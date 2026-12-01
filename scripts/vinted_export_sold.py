@@ -64,6 +64,9 @@ def rows(st: dict, which: str) -> list[dict]:
             "brand": v.get("brand") or "?",
             "price": num(v.get("price")),
             "days_to_sell": days,
+            # upload-to-sale hours from the listing id (sales from 2026-12-01 on)
+            "sold_h_min": v.get("sold_h_min"),
+            "sold_h_max": v.get("sold_h_max"),
             "final": v.get("final") or which,
             "seen_h": round((v.get("sold_seen", v.get("at", 0))
                              - v.get("first_seen", 0)) / 3600, 1)

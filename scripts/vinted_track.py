@@ -108,7 +108,19 @@ BANDS_PER_CYCLE = int(os.environ.get("VT_BANDS_PER_CYCLE", "0"))
 # 60 days tracks ~6,200 (46% more than 30d, ~46% of the feed unwatched) and
 # still retires the stale half. Aged-out rows keep photo, price and brand in
 # the archive; only the sale-watching stops.
-AGE_LIMIT_DAYS = float(os.environ.get("VT_AGE_LIMIT_DAYS", "60"))
+#
+# 2026-12-01, owner's decision: only shoes that sell within ~3 days of upload
+# matter ("I don't care about the shoes that are not sold after 3 days").
+# The watch runs half a day past that, so a sale on day 3 is still seen go
+# missing twice and checked before the listing leaves the window. Each sale
+# records its upload-to-sale hours from the listing id (sold_h_min/max), so
+# "within 3 days" is an exact filter, not this window.
+SALE_WINDOW_DAYS = 3.0
+AGE_LIMIT_DAYS = float(os.environ.get("VT_AGE_LIMIT_DAYS", "3.5"))
+# Category discovery went live in this cycle with a 60-day floor. Listings it
+# admitted that were already past the window when first seen were never
+# watched inside it; they are dropped, not archived as history.
+CAT_START = 1796158800        # 2026-12-01 21:00 UTC
 # Recheck a listing at most this often; absent-from-feed listings jump the queue.
 RECHECK_H = float(os.environ.get("VT_RECHECK_H", "18"))
 
@@ -745,11 +757,21 @@ def mode_plan(indir: str, out: str) -> int:
                 rec["miss"] = rec.get("miss", 0) + 1
                 if rec["miss"] >= MISSES_TO_CHECK:
                     absent_set.add(i)
-        # Older than the age limit by its id: retired without a check. (Absent
-        # ones are checked first - they may have sold.)
+        # Older than the age limit by its id: retired without a check. Absent
+        # ones are checked first, and so is one already missed once: below the
+        # floor it is no longer swept, so its second miss would never come.
+        dropped = 0
         for i in [i for i in st["tracked"] if int(i) < floor_id and i not in absent_set]:
-            rec = st["tracked"].pop(i)
+            rec = st["tracked"][i]
+            if rec.get("miss", 0) >= 1 and not rec.get("outside"):
+                absent_set.add(i)
+                continue
+            st["tracked"].pop(i)
             t = time_of(int(i), pts)
+            if t and rec.get("first_seen", 0) >= CAT_START and \
+                    rec["first_seen"] - t > AGE_LIMIT_DAYS * 86400:
+                dropped += 1               # never watched inside the window
+                continue
             st["archive"][i] = {**rec, "final": "aged_out", "at": now, "aged_by": "id",
                                 "age_days": round((now - t) / 86400, 1) if t else None}
             aged += 1
@@ -763,6 +785,7 @@ def mode_plan(indir: str, out: str) -> int:
             top = max(int(i) for i in seen_now)
             st["id_clock"] = (st.get("id_clock") or [])[-300:] + [[now, top]]
         print(f"category discovery: age floor id {floor_id}, aged out by id {aged}, "
+              f"dropped (admitted past the window) {dropped}, "
               f"{sum(len(v) for v in overfull.values())} bands overfull, "
               f"{split} new band edges", flush=True)
         per = {}
@@ -789,8 +812,11 @@ def mode_plan(indir: str, out: str) -> int:
     # tail rather than zero.
     absent_q = sorted(absent_set,
                       key=lambda i: -(now - st["tracked"][i].get("last_seen", now)))
+    # Under category discovery a listing the sweep just saw is known live, so
+    # rotation is only for the ones discovery cannot see ("outside").
     rot = [i for i in st["tracked"]
            if i not in absent_set
+           and (not cat or st["tracked"][i].get("outside"))
            and now - st["tracked"][i].get("last_check", 0) > RECHECK_H * 3600]
     rot.sort(key=lambda i: st["tracked"][i].get("last_check", 0))
     picked = absent_q[:ABSENT_MAX] + rot[:ROTATE_MAX]
@@ -830,6 +856,7 @@ def mode_plan(indir: str, out: str) -> int:
                      "absent": len(absent_set), "due": len(picked)}
     if cat:
         st["pending"].update(discovery="category", aged_by_id=aged, bands_split=split,
+                             dropped_late=dropped,
                              overfull=sum(len(v) for v in overfull.values()))
     save_state(st)
     json.dump(queue, open(out, "w"), separators=(",", ":"))
@@ -914,6 +941,7 @@ def mode_rescue(queue_file: str, indir: str, out: str) -> int:
 def mode_apply(indir: str) -> int:
     """Fold every shard's verdicts into state. Single writer again."""
     st, now = load_state(), int(time.time())
+    pts, floor_id = clock_points(st), age_floor(st, now)
     verdicts, split = {}, {"absent": {}, "rotation": {}}
     age_buckets: dict[str, dict] = {}
     for fn in sorted(os.listdir(indir)):
@@ -956,10 +984,17 @@ def mode_apply(indir: str) -> int:
                 # accurate to one cycle. first_seen only says when WE noticed
                 # the listing, which is bounded by our own cadence and says
                 # nothing about how long it really took.
+                # Upload time from the id; the sale fell between the last
+                # sweep that saw it and this check.
+                t = time_of(int(iid), pts)
+                timing = {} if not t else {
+                    "up_t": int(t),
+                    "sold_h_min": round(max(0, rec.get("last_seen", now) - t) / 3600, 1),
+                    "sold_h_max": round((now - t) / 3600, 1)}
                 st["sold"][iid] = {**rec, "sold_seen": now,
                                    "age_at_sale": r.get("age_days"),
                                    "availability": r.get("availability"),
-                                   "was_absent": bool(r.get("absent"))}
+                                   "was_absent": bool(r.get("absent")), **timing}
                 st["archive"][iid] = {**rec, "final": "sold", "at": now}
                 st["tracked"].pop(iid, None)
             elif v == "deleted":
@@ -976,9 +1011,10 @@ def mode_apply(indir: str) -> int:
                 st["archive"][iid] = {**rec, "final": "gone", "at": now,
                                       "age_at_end": r.get("age_days")}
                 st["tracked"].pop(iid, None)
-            elif (r.get("age_days") or 0) > AGE_LIMIT_DAYS:
+            elif (r.get("age_days") or 0) > AGE_LIMIT_DAYS or \
+                    (v == "live" and floor_id and int(iid) < floor_id):
                 st["archive"][iid] = {**rec, "final": "aged_out", "at": now,
-                                      "age_days": r["age_days"]}
+                                      "age_days": r.get("age_days")}
                 st["tracked"].pop(iid, None)
             elif r.get("age_days") is not None:
                 rec["age_days"] = r["age_days"]
@@ -989,7 +1025,7 @@ def mode_apply(indir: str) -> int:
                          "checked": sum(verdicts.values()),
                          "verdicts": verdicts, "split": split,
                          **{k: p[k] for k in ("discovery", "aged_by_id", "bands_split",
-                                              "overfull") if k in p}})
+                                              "overfull", "dropped_late") if k in p}})
     save_state(st)
     print("verdicts:", verdicts, flush=True)
     for o in ("absent", "rotation"):

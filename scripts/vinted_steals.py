@@ -28,6 +28,7 @@ Closed listings (append-only per day): data/steals/days/YYYY-MM-DD.jsonl
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import random
@@ -369,14 +370,54 @@ def close(rec: dict, outcome: str, now: float) -> dict:
         rec["sold_h_est"] = round(((rec["last_live"] + now) / 2 - up) / 3600, 2)
         rec["sold_h_min"] = round((rec["last_live"] - rec["up_hi"]) / 3600, 2)
         rec["sold_h_max"] = round((now - rec["up_lo"]) / 3600, 2)
-        # A steal only when the sale time is known to within 4 hours. After a
-        # gap in the runs the sale window spans the gap, and its midpoint can
-        # fall under 12h for a listing that took longer; those are kept but
-        # marked uncertain instead.
-        spread = rec["sold_h_max"] - rec["sold_h_min"]
-        rec["steal"] = rec["sold_h_est"] <= STEAL_H and spread <= 4
-        rec["steal_uncertain"] = rec["sold_h_est"] <= STEAL_H and spread > 4
+        flag_steal(rec)
     return rec
+
+
+def flag_steal(rec: dict) -> None:
+    """Steal = sold within STEAL_H of upload, judged on the whole window.
+
+    The sale fell between sold_h_min and sold_h_max hours after upload. All
+    of it under 12h: a steal. All of it over: not. Straddling 12h: uncertain.
+    (From 2026-11-21 to 12-01 the rule was "midpoint under 12h and window
+    under 4h wide", which marked ~45% of sure steals uncertain: a sale is only
+    seen at its page check, typically ~5h after the last sweep saw it live,
+    so windows are 5-6h wide in normal running - yet a listing 3h old and
+    gone 5h later is surely a steal. Windows spanning a gap in the runs
+    straddle 12h and still land in uncertain.)
+    """
+    rec["steal"] = rec["sold_h_max"] <= STEAL_H
+    rec["steal_uncertain"] = rec["sold_h_min"] <= STEAL_H < rec["sold_h_max"]
+
+
+def reflag_1201(st: dict) -> int:
+    """One-off: apply flag_steal to every stored sale (window_bad excepted).
+
+    Days before 2026-11-21 used "midpoint under 12h", which counted straddling
+    sales as steals; days after used the 4h rule above. Both are replaced, so
+    the whole history follows one rule. Old flags stay in git history.
+    """
+    if st.get("reflag_1201"):
+        return 0
+    changed = 0
+    for path in sorted(glob.glob(os.path.join(DIR, "days", "*.jsonl"))):
+        out, dirty = [], False
+        for line_ in open(path):
+            r = json.loads(line_)
+            if r.get("outcome") == "sold" and not r.get("window_bad") and "sold_h_max" in r:
+                before = (r.get("steal"), r.get("steal_uncertain"))
+                flag_steal(r)
+                if (r["steal"], r["steal_uncertain"]) != before:
+                    changed += 1
+                    dirty = True
+            out.append(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
+        if dirty:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as fh:
+                fh.write("\n".join(out) + "\n")
+            os.replace(tmp, path)
+    st["reflag_1201"] = changed or -1
+    return changed
 
 
 def repair_1121(st: dict, watch: dict) -> int:
@@ -412,9 +453,7 @@ def repair_1121(st: dict, watch: dict) -> int:
                     r.update(steal=False, steal_uncertain=False, window_bad=True)
                     fixed += 1
                 else:
-                    spread = r["sold_h_max"] - r["sold_h_min"]
-                    r["steal"] = r["sold_h_est"] <= STEAL_H and spread <= 4
-                    r["steal_uncertain"] = r["sold_h_est"] <= STEAL_H and spread > 4
+                    flag_steal(r)
             elif bad(r):
                 r["window_bad"] = True
             out.append(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
@@ -468,6 +507,7 @@ def main() -> int:
         watch.pop(k)
     ev["dropped_old_id"] = len(old)
     ev["repaired_1121"] = repair_1121(st, watch)
+    ev["reflagged_1201"] = reflag_1201(st)
     ev["rebased"] = []
     ev["old_by_clock"] = 0
 

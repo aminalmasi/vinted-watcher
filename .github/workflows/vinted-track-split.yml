@@ -64,10 +64,13 @@ jobs:
   # so a bad address takes out five brands instead of ten.
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix: { shard: [0, 1] }
+      # Four since category discovery (2026-12-02): every shoe category of
+      # every brand down to the 60-day age floor is ~4x the pages of the old
+      # text search, and four runners spread it (and any block) thinner.
+      matrix: { shard: [0, 1, 2, 3] }
     env:
       VT_BANDS_PER_CYCLE: '0'      # every band
       VT_MAX_REQ: '1000'
@@ -86,7 +89,7 @@ jobs:
       - run: pip install --quiet requests
       - run: >
           python scripts/vinted_track.py --mode discover
-          --shard ${{ matrix.shard }} --shards 2
+          --shard ${{ matrix.shard }} --shards 4
           --out found-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:
@@ -124,6 +127,7 @@ jobs:
           git config user.name  'vinted-tracker[bot]'
           git config user.email 'vinted-tracker@users.noreply.github.com'
           git add data/vinted_track.json
+          if [ -f data/shoe_bands.json ]; then git add data/shoe_bands.json; fi
           git diff --cached --quiet || {
             git commit -m "vinted plan: $(date -u +%Y-%m-%dT%H:%MZ)"
             git pull --rebase -X theirs --autostash origin main || git rebase --abort || true

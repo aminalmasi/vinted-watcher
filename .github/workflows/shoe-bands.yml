@@ -1,0 +1,31 @@
+name: shoe-bands
+
+# One-off (re-run when bands drift badly): measure each brand's live shoe stock
+# per category and cut it into price bands of under 700 listings, for the shoe
+# tracker's category discovery. Page-one requests only (~400). Writes a
+# CANDIDATE file; it goes live once renamed to data/shoe_bands.json.
+on: { workflow_dispatch: {} }
+permissions: { contents: write }
+concurrency: { group: shoe-bands, cancel-in-progress: false }
+jobs:
+  bands:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      VT_GAP: '4.0'
+      VT_MAX_REQ: '1500'
+      SB_OUT: data/shoe_bands.candidate.json
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - run: python scripts/shoe_bands.py
+      - name: Persist candidate bands
+        run: |
+          git config user.name  'vinted-tracker[bot]'
+          git config user.email 'vinted-tracker@users.noreply.github.com'
+          git add data/shoe_bands.candidate.json
+          git commit -m "shoe bands candidate: $(date -u +%Y-%m-%dT%H:%MZ)"
+          for i in 1 2 3; do git pull --rebase origin main && git push origin main && break; sleep 10; done

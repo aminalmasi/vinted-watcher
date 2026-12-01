@@ -1,4 +1,9 @@
-"""Price bands for the shoe tracker's category discovery.
+"""Live shoe STOCK per brand x category (all ages), by price-band bisection.
+
+Not used by the tracker: its bands are sized by listings under the age limit
+and size themselves (vinted_track.split_bands). Sizing by total stock, as
+below, gives ~10x too many bands - Gucci women's shoes alone is ~95k live
+listings, ~85% of them older than 60 days. Kept as a stock counter.
 
 Discovery searches each brand (by its Vinted brand ids) in each shoe category,
 one price band at a time, and must read a band to the end: Vinted serves at

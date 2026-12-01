@@ -20,7 +20,7 @@ every IP now, including a datacenter one, so it is gone rather than blocked.
 Actions reads these pages unproxied, so this costs no proxy credit.
 """
 from __future__ import annotations
-import json, os, random, re, sys, time
+import json, math, os, random, re, sys, time
 import requests
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -123,9 +123,19 @@ RECHECK_H = float(os.environ.get("VT_RECHECK_H", "18"))
 # of upload, the tracker had seen ~5%.
 #
 # So discovery now asks by brand ID in each shoe CATEGORY, newest first, one
-# price band at a time (data/shoe_bands.json, built by scripts/shoe_bands.py),
-# and reads each band down to the age limit. Categories are queried one at a
-# time: combining several in one search was probed to LOSE listings.
+# price band at a time (data/shoe_bands.json), and reads each band down to the
+# age limit. Categories are queried one at a time: combining several in one
+# search was probed to LOSE listings.
+#
+# Bands are sized by YOUNG listings, not by stock. Vinted serves 960 results
+# of a search, but a newest-first read stops at the age floor anyway, so a
+# band only has to hold fewer than ~960 listings under AGE_LIMIT_DAYS old. A
+# first calibration sized bands by total live stock (Gucci women's shoes alone
+# is ~95k, ~85% of it older than 60 days) and would have cost ~800 bands, i.e.
+# ~800 requests a cycle spent on band overhead. So every brand x category
+# starts as ONE band; a band that hits 10 pages before the floor estimates its
+# young count from how far back its 960 results reached in ids, and splits
+# into that many parts at once.
 ROOTS = ["16", "1231", "2985", "2990"]   # women, men, designer women, designer men
 SHOE_BRANDS = os.path.join(REPO, "data", "shoe_brands.json")
 SHOE_BANDS = os.path.join(REPO, "data", "shoe_bands.json")
@@ -139,7 +149,13 @@ MISSES_TO_CHECK = int(os.environ.get("VT_MISSES", "2"))
 # A listing checked LIVE while absent twice is outside what discovery can see
 # (another category, a brand id we do not search); it drops to rotation.
 OUTSIDE_AFTER = 2
-SPLIT_TARGET = 700
+# A split aims for this many young listings per band: room to grow before
+# the 960 ceiling, and bumped old listings also take up result slots.
+SPLIT_TARGET = int(os.environ.get("VT_SPLIT_TARGET", "600"))
+MAX_SPLIT = 24
+# A discovery shard stops starting new bands after this many minutes, so it
+# writes what it read before the job's own timeout kills it with nothing.
+DISCOVER_MIN = float(os.environ.get("VT_DISCOVER_MIN", "36"))
 
 
 def price_params(lo, hi) -> list:
@@ -200,75 +216,99 @@ def age_floor(st: dict, now: float) -> int:
     return id_at(now - AGE_LIMIT_DAYS * 86400, clock_points(st))
 
 
-def cat_sweep(s, brand: str, ids: list, bands: dict, floor_id: int):
-    """One brand's shoes, every category and price band, down to floor_id.
+def shoe_units(bands: dict, brands: list) -> list:
+    """Every [brand, category, lo, hi] band, grouped by brand, so dealing
+    them out round-robin gives each shard a share of every brand."""
+    units = []
+    for b in brands:
+        for root in ROOTS:
+            edges = (bands.get(b) or {}).get(root) or [0, None]
+            units += [[b, root, lo, hi] for lo, hi in zip(edges, edges[1:])]
+    return units
 
-    Each band is read newest first until the page MEDIAN id is below the age
-    floor (never the page's low end: newest-first feeds mix in old listings
-    sellers bumped back to the top, 3-27% of a page), or until the feed ends.
-    A band still above the floor after 10 pages is overfull: its listings
-    below the last median were not reached, so it is reported for a split
-    and only counted as swept down to where it got.
+
+def band_sweep(s, ids: list, root: str, lo, hi, floor_id: int):
+    """One brand's shoes in one category and price band, down to floor_id.
+
+    Read newest first until the page MEDIAN id is below the age floor (never
+    the page's low end: newest-first feeds mix in old listings sellers bumped
+    back to the top, 3-27% of a page), or until the feed ends. A band still
+    above the floor after 10 pages is overfull: its listings below the last
+    median were not reached, so it is only counted as swept down to where it
+    got, and reported with an estimate of its young count for a split.
+
+    Returns (found, span or None, overfull entry or None).
     """
     from vinted_steals import cards       # structured card parser
-    found, spans, over = {}, [], []
-    for root in ROOTS:
-        edges = bands.get(root) or [0, None]
-        for lo, hi in zip(edges, edges[1:]):
-            base = [("catalog[]", root)] + [("brand_ids[]", b) for b in ids] + \
-                [("order", "newest_first")] + price_params(lo, hi)
-            floor, complete, prices = None, False, []
-            for page in range(1, PAGES + 1):
-                r = get(s, "https://www.vinted.it/catalog", params=base + [("page", page)])
-                if r is None or r.status_code != 200:
-                    break
-                cs = cards(r.text)
-                organic = sorted((c["id"] for c in cs if not c["promoted"]), reverse=True)
-                for c in cs:
-                    if c["promoted"] or not c.get("url"):
-                        continue
-                    slug = c["url"].rstrip("/").rsplit("/", 1)[-1].split("-", 1)
-                    found[str(c["id"])] = {
-                        "slug": slug[1] if len(slug) > 1 else "",
-                        "price": None if c["price"] is None else f"{c['price']:.2f}",
-                        "img": c.get("photo"), "root": root,
-                        "title": c.get("title"), "likes": c.get("likes")}
-                    if c["price"]:
-                        prices.append(c["price"])
-                if len(organic) < 48:            # the feed ran out
-                    floor, complete = 0, True
-                    break
-                floor = organic[len(organic) // 2]
-                if floor < floor_id:
-                    complete = True
-                    break
-            if floor is not None:
-                # [category, lo, hi, lowest id the sweep is known to have passed]
-                spans.append([root, lo, hi, floor])
-            if not complete and floor is not None:
-                over.append([root, lo, hi, sorted(prices)])
-            if PACE.blocked or PACE.spent:
-                return found, spans, over
-    return found, spans, over
+    base = [("catalog[]", root)] + [("brand_ids[]", b) for b in ids] + \
+        [("order", "newest_first")] + price_params(lo, hi)
+    found, seen, prices = {}, set(), []
+    floor, complete, top = None, False, 0
+    for page in range(1, PAGES + 1):
+        r = get(s, "https://www.vinted.it/catalog", params=base + [("page", page)])
+        if r is None or r.status_code != 200:
+            break
+        cs = cards(r.text)
+        organic = sorted((c["id"] for c in cs if not c["promoted"]), reverse=True)
+        for c in cs:
+            if c["promoted"] or not c.get("url"):
+                continue
+            seen.add(c["id"])
+            slug = c["url"].rstrip("/").rsplit("/", 1)[-1].split("-", 1)
+            found[str(c["id"])] = {
+                "slug": slug[1] if len(slug) > 1 else "",
+                "price": None if c["price"] is None else f"{c['price']:.2f}",
+                "img": c.get("photo"), "root": root,
+                "title": c.get("title"), "likes": c.get("likes")}
+            if c["price"]:
+                prices.append(c["price"])
+        if organic:
+            top = max(top, organic[0])
+        if len(organic) < 48:            # the feed ran out
+            floor, complete = 0, True
+            break
+        floor = organic[len(organic) // 2]
+        if floor < floor_id:
+            complete = True
+            break
+    if floor is None:
+        return found, None, None
+    # [category, lo, hi, lowest id the sweep is known to have passed]
+    span = [root, lo, hi, floor]
+    if complete:
+        return found, span, None
+    # 960 results reached back from `top` to `floor` in ids; the band's young
+    # listings reach back to floor_id. Ids are a clock, so scale.
+    est = int(len(seen) * (top - floor_id) / max(1, top - floor)) if top > floor else 2 * len(seen)
+    return found, span, [root, lo, hi, sorted(prices), est]
 
 
 def split_bands(bands: dict, brand: str, over: list) -> int:
-    """Split each overfull band at its observed price quantiles."""
+    """Split each overfull band into enough parts for its estimated young
+    count, cutting at the quantiles of the prices it showed."""
     n = 0
-    for root, lo, hi, prices in over:
-        edges = bands.setdefault(brand, {}).get(root) or [0, None]
-        xs = [p for p in prices if p > (lo or 0) and (hi is None or p < hi)]
-        if not xs:
+    for root, lo, hi, prices, est in over:
+        edges = bands.setdefault(brand, {}).setdefault(root, [0, None])
+        if lo not in edges:
             continue
-        c = int(round(xs[len(xs) // 2]))
-        if c <= (lo or 0) or (hi is not None and c >= hi) or c in edges:
+        i = edges.index(lo)
+        if i + 1 >= len(edges) or edges[i + 1] != hi:
+            continue                     # the band changed since it was swept
+        k = min(MAX_SPLIT, max(2, math.ceil(est / SPLIT_TARGET)))
+        xs = sorted(p for p in prices if p > (lo or 0) and (hi is None or p < hi))
+        cs = []
+        for j in range(1, k):
+            if not xs:
+                break
+            c = int(round(xs[min(len(xs) - 1, len(xs) * j // k)]))
+            if c > (lo or 0) and (hi is None or c < hi) and c not in cs:
+                cs.append(c)
+        if not cs:
+            print(f"    {brand} {root} [{lo}, {hi}] overfull but cannot split "
+                  f"(one price)", flush=True)
             continue
-        i = edges.index(lo) if lo in edges else None
-        if i is None:
-            continue
-        edges.insert(i + 1, c)
-        bands[brand][root] = edges
-        n += 1
+        edges[i + 1:i + 1] = sorted(cs)
+        n += len(cs)
     return n
 
 
@@ -604,29 +644,9 @@ def mode_discover(shard: int, shards: int, out: str) -> int:
     if mine:
         off = cyc % len(mine)
         mine = mine[off:] + mine[:off]
-    print(f"discover shard {shard}/{shards}: {mine} ({DISCOVERY})", flush=True)
     if DISCOVERY == "category":
-        st = load_state()
-        floor_id = age_floor(st, time.time())
-        ids_of = json.load(open(SHOE_BRANDS))
-        bands = json.load(open(SHOE_BANDS))
-        s, found, swept, over = session(), {}, {}, {}
-        for b in mine:
-            f, spans, ov = cat_sweep(s, b, ids_of[b], bands.get(b, {}), floor_id)
-            swept[b], over[b] = spans, ov
-            for iid, v in f.items():
-                v["brand"] = b
-                found[iid] = v
-            print(f"  {b:<20} {len(f):>5} listings, {len(spans)} bands swept, "
-                  f"{len(ov)} overfull", flush=True)
-            if PACE.blocked or PACE.spent:
-                print(f"  stopped: {'blocked' if PACE.blocked else 'request budget'}", flush=True)
-                break
-        json.dump({"found": found, "swept": swept, "overfull": over,
-                   "floor_id": floor_id}, open(out, "w"), separators=(",", ":"))
-        print(f"shard {shard}: {len(found):,} listings in {PACE.count} requests "
-              f"-> {out}", flush=True)
-        return 0
+        return discover_category(shard, shards, out, cyc)
+    print(f"discover shard {shard}/{shards}: {mine} ({DISCOVERY})", flush=True)
     s, bands, found = session(), load_bands(), {}
     cycle = cyc
     swept = {}
@@ -647,6 +667,52 @@ def mode_discover(shard: int, shards: int, out: str) -> int:
     return 0
 
 
+def discover_category(shard: int, shards: int, out: str, cyc: int) -> int:
+    """Sweep this shard's share of every brand's bands. Touches no state.
+
+    Bands are dealt out one by one, not brand by brand: Gucci alone has more
+    young shoes than several other brands together, so brand shards would
+    leave one runner doing most of the work. The order rotates each cycle so
+    a shard stopped partway does not always lose the same bands.
+    """
+    st = load_state()
+    floor_id = age_floor(st, time.time())
+    ids_of = json.load(open(SHOE_BRANDS))
+    bands = json.load(open(SHOE_BANDS))
+    units = [u for i, u in enumerate(shoe_units(bands, list(ids_of))) if i % shards == shard]
+    if units:
+        off = cyc % len(units)
+        units = units[off:] + units[:off]
+    print(f"discover shard {shard}/{shards}: {len(units)} bands (category), "
+          f"age floor id {floor_id}", flush=True)
+    s, found, swept, over = session(), {}, {}, {}
+    deadline, done, t0 = time.time() + DISCOVER_MIN * 60, 0, time.time()
+    for b, root, lo, hi in units:
+        if time.time() > deadline:
+            print(f"  time limit: {len(units) - done} bands left for next cycle", flush=True)
+            break
+        f, span, ov = band_sweep(s, ids_of[b], root, lo, hi, floor_id)
+        for iid, v in f.items():
+            v["brand"] = b
+            found[iid] = v
+        if span:
+            swept.setdefault(b, []).append(span)
+        if ov:
+            over.setdefault(b, []).append(ov)
+            print(f"  {b:<20} {root:>5} [{lo}, {hi}] overfull, ~{ov[4]:,} young", flush=True)
+        done += 1
+        if PACE.blocked or PACE.spent:
+            print(f"  stopped: {'blocked' if PACE.blocked else 'request budget'}, "
+                  f"{len(units) - done} bands left", flush=True)
+            break
+    json.dump({"found": found, "swept": swept, "overfull": over,
+               "floor_id": floor_id}, open(out, "w"), separators=(",", ":"))
+    print(f"shard {shard}: {len(found):,} listings, {done}/{len(units)} bands, "
+          f"{sum(len(v) for v in over.values())} overfull, {PACE.count} requests, "
+          f"{(time.time() - t0) / 60:.0f} min -> {out}", flush=True)
+    return 0
+
+
 def mode_plan(indir: str, out: str) -> int:
     """Merge shard discoveries into state and decide what to check."""
     st, now = load_state(), int(time.time())
@@ -656,8 +722,11 @@ def mode_plan(indir: str, out: str) -> int:
         if fn.endswith(".json"):
             d = json.load(open(os.path.join(indir, fn)))
             seen_now.update(d.get("found", {}))
-            swept.update(d.get("swept", {}))
-            overfull.update(d.get("overfull", {}))
+            # Category shards share brands, so spans are pooled, not replaced.
+            for b, v in d.get("swept", {}).items():
+                swept.setdefault(b, []).extend(v)
+            for b, v in d.get("overfull", {}).items():
+                overfull.setdefault(b, []).extend(v)
     print(f"total distinct discovered: {len(seen_now):,}", flush=True)
     cat = any(v and len(v[0]) == 4 for v in swept.values())
     floor_id, aged, split = 0, 0, 0
@@ -694,7 +763,16 @@ def mode_plan(indir: str, out: str) -> int:
             top = max(int(i) for i in seen_now)
             st["id_clock"] = (st.get("id_clock") or [])[-300:] + [[now, top]]
         print(f"category discovery: age floor id {floor_id}, aged out by id {aged}, "
-              f"bands split {split}", flush=True)
+              f"{sum(len(v) for v in overfull.values())} bands overfull, "
+              f"{split} new band edges", flush=True)
+        per = {}
+        for v in seen_now.values():
+            per[v.get("brand")] = per.get(v.get("brand"), 0) + 1
+        est = {b: sum(o[4] for o in ov) for b, ov in overfull.items()}
+        for b in sorted(per, key=lambda x: -per[x]):
+            print(f"  {b:<20} {per[b]:>6} seen" +
+                  (f"  (+ overfull bands, ~{est[b]:,} young there)" if est.get(b) else ""),
+                  flush=True)
 
     # The queue is absence-driven, with rotation only as a bounded tail.
     #
@@ -866,8 +944,11 @@ def mode_apply(indir: str) -> int:
                 # sees (another category, an unsearched brand id). After
                 # OUTSIDE_AFTER of these it is left to the 18h rotation
                 # instead of being re-checked every cycle.
+                # One found by the old text search has no category on record
+                # and was only counted absent once ALL four shoe categories
+                # were swept past it, so one live check is proof enough.
                 rec["live_absent"] = rec.get("live_absent", 0) + 1
-                if rec["live_absent"] >= OUTSIDE_AFTER:
+                if rec["live_absent"] >= (OUTSIDE_AFTER if rec.get("root") else 1):
                     rec["outside"] = True
             if v == "sold":
                 # age_days is read off the very page that confirmed the sale,

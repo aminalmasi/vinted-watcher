@@ -1,0 +1,24 @@
+name: coverage-probe
+# One-off: does the shoe tracker's brand-id search miss shoes that a text
+# search for the brand name finds? See scripts/coverage_probe.py. Manual only.
+on:
+  workflow_dispatch:
+
+permissions: { contents: read }
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VT_GAP: '5.0'
+      VT_MAX_REQ: '600'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - run: python scripts/coverage_probe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: coverage-probe, path: coverage_probe.json }

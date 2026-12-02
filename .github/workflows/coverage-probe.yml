@@ -3,6 +3,10 @@ name: coverage-probe
 # search for the brand name finds? See scripts/coverage_probe.py. Manual only.
 on:
   workflow_dispatch:
+    inputs:
+      script:
+        description: 'coverage_probe or promoted_probe'
+        default: 'coverage_probe'
 
 permissions: { contents: read }
 
@@ -18,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: pip install --quiet requests
-      - run: python scripts/coverage_probe.py
+      - run: python scripts/${{ inputs.script }}.py
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: coverage-probe, path: coverage_probe.json }
+        with: { name: '${{ inputs.script }}', path: '${{ inputs.script }}.json' }

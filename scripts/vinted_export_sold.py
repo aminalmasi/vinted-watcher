@@ -23,6 +23,7 @@ import html
 import json
 import os
 import subprocess
+import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGES = "/extra/malmasik/vinted_images"
@@ -35,6 +36,21 @@ def state() -> dict:
     A stale working-tree copy of this file once got swept into a commit and
     reverted 37 confirmed sales, so this reads from git instead.
     """
+    # Since 2026-12-02 the live state is a release asset (scripts/track_state.sh);
+    # main only holds a daily snapshot, which is the fallback.
+    gh = "/extra/malmasik/.local/bin/gh"
+    try:
+        name = subprocess.run(
+            [gh, "release", "view", "track-state", "--json", "assets", "--jq",
+             '[.assets[].name | select(startswith("vinted_track-"))] | sort | last // empty'],
+            cwd=REPO, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+        if name:
+            with tempfile.TemporaryDirectory() as d:
+                subprocess.run([gh, "release", "download", "track-state", "-p", name, "-D", d],
+                               cwd=REPO, capture_output=True, check=True, timeout=300)
+                return json.load(open(os.path.join(d, name)))
+    except (subprocess.SubprocessError, OSError, ValueError):
+        pass
     out = subprocess.run(["git", "show", "origin/main:data/vinted_track.json"],
                          cwd=REPO, capture_output=True, check=True)
     return json.loads(out.stdout)

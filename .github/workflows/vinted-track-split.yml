@@ -82,11 +82,15 @@ jobs:
       # DID complete, the 60-day window found 5.5 sales/hour against 3.1 for the
       # old 180-day window: the bottleneck is discovery, not the corpus.
       VT_GAP: '5.0'
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: pip install --quiet requests
+      # State (cycle number, id clock, bands) is a release asset, not a file
+      # in git: see scripts/track_state.sh.
+      - run: bash scripts/track_state.sh load
       - run: >
           python scripts/vinted_track.py --mode discover
           --shard ${{ matrix.shard }} --shards 4
@@ -100,6 +104,8 @@ jobs:
     needs: discover
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       # ref: main matters. Checkout defaults to the SHA that TRIGGERED the run,
       # so by the time these later jobs start they would be reading a state
@@ -110,6 +116,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: pip install --quiet requests
+      - run: bash scripts/track_state.sh load
       - uses: actions/download-artifact@v4
         with: { path: found, pattern: 'found-*', merge-multiple: true }
         # The queue is absence-driven now - every absent listing, plus a
@@ -120,18 +127,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: queue, path: queue.json }
       # Newly discovered listings are state too; losing them would mean
-      # rediscovering the whole corpus next cycle.
-      - run: python scripts/vinted_merge_state.py
+      # rediscovering the whole corpus next cycle. Saved as a release asset
+      # (2026-12-02): committing it every cycle grew the repository ~0.45 MB
+      # a commit. Runs never overlap, so there is nothing to merge.
       - name: Persist discoveries
-        run: |
-          git config user.name  'vinted-tracker[bot]'
-          git config user.email 'vinted-tracker@users.noreply.github.com'
-          git add data/vinted_track.json
-          if [ -f data/shoe_bands.json ]; then git add data/shoe_bands.json; fi
-          git diff --cached --quiet || {
-            git commit -m "vinted plan: $(date -u +%Y-%m-%dT%H:%MZ)"
-            git pull --rebase -X theirs --autostash origin main || git rebase --abort || true
-            git push origin main; }
+        run: bash scripts/track_state.sh save
 
   check:
     needs: plan
@@ -193,22 +193,31 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with: { ref: main }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: pip install --quiet requests
+      - run: bash scripts/track_state.sh load
       - uses: actions/download-artifact@v4
         with: { path: verdicts, pattern: 'verdicts-*', merge-multiple: true }
       - run: python scripts/vinted_track.py --mode apply --in verdicts
-      - run: python scripts/vinted_merge_state.py
+      # Once a day the state also goes to main: a backup outside the release,
+      # and the copy that scripts on the cluster read from git.
       - name: Persist verdicts
         run: |
-          git config user.name  'vinted-tracker[bot]'
-          git config user.email 'vinted-tracker@users.noreply.github.com'
-          git add data/vinted_track.json
-          git diff --cached --quiet || {
-            git commit -m "vinted track: $(date -u +%Y-%m-%dT%H:%MZ)"
-            git pull --rebase -X theirs --autostash origin main || git rebase --abort || true
-            git push origin main; }
+          snap=0
+          bash scripts/track_state.sh snapshot-due && snap=1
+          bash scripts/track_state.sh save
+          if [ $snap = 1 ]; then
+            git config user.name  'vinted-tracker[bot]'
+            git config user.email 'vinted-tracker@users.noreply.github.com'
+            git add data/vinted_track.json data/shoe_bands.json
+            git diff --cached --quiet || {
+              git commit -m "vinted track daily snapshot: $(date -u +%Y-%m-%dT%H:%MZ)"
+              git pull --rebase -X theirs --autostash origin main || git rebase --abort || true
+              git push origin main; }
+          fi

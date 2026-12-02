@@ -54,7 +54,12 @@ LAST=/extra/malmasik/vinted_sched/last_dispatch
 # for the 120-minute slot" and T drifted to 1.84h; 85 fires on the 90-minute
 # slot for the 1.5h the owner asked for. Measured beforehand: 0 refusals in
 # the last 15 cycles, 0.03% over the week.
-MIN_GAP_MIN=${VT_MIN_GAP_MIN:-85}
+#
+# 2026-12-02: 85 -> 25, every 30-minute slot (owner: the real steals sell in
+# under 1.5h). With the 3.5-day window a cycle is 8-17 min and ~200 requests,
+# so a slot is never still busy. A listing that lives longer than ~38 min (30
+# plus the discovery spread) is now always seen; at 90 it was ~98 min.
+MIN_GAP_MIN=${VT_MIN_GAP_MIN:-25}
 
 log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; }
 

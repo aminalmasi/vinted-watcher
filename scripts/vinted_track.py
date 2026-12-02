@@ -170,6 +170,16 @@ OUTSIDE_AFTER = 2
 # the 960 ceiling, and bumped old listings also take up result slots.
 SPLIT_TARGET = int(os.environ.get("VT_SPLIT_TARGET", "600"))
 MAX_SPLIT = 24
+# PROMOTED listings (probe 2026-12-02): a listing a seller pays to promote is
+# taken OUT of the organic results and shown only in promoted slots - 60 of
+# 60 sampled were our brand and a shoe category, 0 of 60 appeared organically
+# even when the search was narrowed to their exact price, and 82% were under
+# 7.5 days old by id. Skipping promoted cards made them invisible. So they
+# count as seen; but promoted slots rotate, so a promoted listing's absence
+# from a sweep means nothing - it is checked directly instead, every
+# PROMO_CHECK_H hours that no sweep has shown it.
+PROMO_CHECK_H = float(os.environ.get("VT_PROMO_CHECK_H", "2"))
+PROMO_MAX = int(os.environ.get("VT_PROMO_MAX", "300"))
 # A discovery shard stops starting new bands after this many minutes, so it
 # writes what it read before the job's own timeout kills it with nothing.
 DISCOVER_MIN = float(os.environ.get("VT_DISCOVER_MIN", "20"))
@@ -290,15 +300,20 @@ def band_sweep(s, ids: list, root: str, lo, hi, floor_id: int):
         cs = cards(r.text)
         organic = sorted((c["id"] for c in cs if not c["promoted"]), reverse=True)
         for c in cs:
-            if c["promoted"] or not c.get("url"):
+            if not c.get("url"):
                 continue
-            seen.add(c["id"])
+            if c["promoted"] and str(c["id"]) in found:
+                continue                 # an organic sighting outranks a promoted one
             slug = c["url"].rstrip("/").rsplit("/", 1)[-1].split("-", 1)
             found[str(c["id"])] = {
                 "slug": slug[1] if len(slug) > 1 else "",
                 "price": None if c["price"] is None else f"{c['price']:.2f}",
                 "img": c.get("photo"), "root": root,
-                "title": c.get("title"), "likes": c.get("likes")}
+                "title": c.get("title"), "likes": c.get("likes"),
+                "promo": bool(c["promoted"])}
+            if c["promoted"]:
+                continue                 # out of order: no part in floors or estimates
+            seen.add(c["id"])
             if c["price"]:
                 prices.append(c["price"])
         if organic:
@@ -733,6 +748,8 @@ def discover_category(shard: int, shards: int, out: str, cyc: int) -> int:
         f, span, ov = band_sweep(s, ids_of[b], root, lo, hi, floor_id)
         pages[unit_key(b, root, lo)] = f.pop("_pages", 0)
         for iid, v in f.items():
+            if v.get("promo") and iid in found:
+                continue
             v["brand"] = b
             found[iid] = v
         if span:
@@ -761,7 +778,9 @@ def mode_plan(indir: str, out: str) -> int:
     for fn in sorted(os.listdir(indir)):
         if fn.endswith(".json"):
             d = json.load(open(os.path.join(indir, fn)))
-            seen_now.update(d.get("found", {}))
+            for iid, v in d.get("found", {}).items():
+                if not (v.get("promo") and iid in seen_now):
+                    seen_now[iid] = v
             # Category shards share brands, so spans are pooled, not replaced.
             for b, v in d.get("swept", {}).items():
                 swept.setdefault(b, []).extend(v)
@@ -780,7 +799,7 @@ def mode_plan(indir: str, out: str) -> int:
         floor_id = age_floor(st, now)
         absent_set = set()
         for i, rec in st["tracked"].items():
-            if i in seen_now or rec.get("outside"):
+            if i in seen_now or rec.get("outside") or rec.get("promo_at"):
                 continue
             if covered(rec, swept, i):
                 rec["miss"] = rec.get("miss", 0) + 1
@@ -851,7 +870,18 @@ def mode_plan(indir: str, out: str) -> int:
            and (not cat or st["tracked"][i].get("outside"))
            and now - st["tracked"][i].get("last_check", 0) > RECHECK_H * 3600]
     rot.sort(key=lambda i: st["tracked"][i].get("last_check", 0))
-    picked = absent_q[:ABSENT_MAX] + rot[:ROTATE_MAX]
+    # Promoted listings no sweep showed this cycle: a direct check stands in
+    # for the absence rule, every PROMO_CHECK_H hours.
+    def known_live(r):
+        return max(r.get("last_seen", 0), r.get("live_at", 0))
+    promo_q = [i for i, r in st["tracked"].items()
+               if r.get("promo_at") and i not in seen_now and i not in absent_set
+               and now - max(known_live(r), r.get("last_check", 0)) >= PROMO_CHECK_H * 3600]
+    promo_q.sort(key=lambda i: known_live(st["tracked"][i]))
+    promo_q = promo_q[:PROMO_MAX]
+    pq = set(promo_q)
+    rot = [i for i in rot if i not in pq]
+    picked = absent_q[:ABSENT_MAX] + promo_q + rot[:ROTATE_MAX]
     if len(absent_set) > ABSENT_MAX:
         print(f"  WARNING {len(absent_set) - ABSENT_MAX} absent listings over "
               f"the safety cap - raise VT_ABSENT_MAX", flush=True)
@@ -862,9 +892,12 @@ def mode_plan(indir: str, out: str) -> int:
                               / 3600, 1) if i in absent_set else 0.0}
              for i in picked]
 
+    promo_seen = 0
     for iid, v in seen_now.items():
         v.pop("title", None)
         v.pop("likes", None)                   # state size: ~50k tracked rows
+        promo = v.pop("promo", False)
+        promo_seen += promo
         if iid in st["tracked"]:
             rec = st["tracked"][iid]
             rec["last_seen"] = now
@@ -872,6 +905,10 @@ def mode_plan(indir: str, out: str) -> int:
                 rec.update(miss=0, live_absent=0, outside=False, root=v.get("root"))
                 if v.get("price"):
                     rec["price"] = v["price"]
+                if promo:
+                    rec["promo_at"] = now
+                else:
+                    rec.pop("promo_at", None)  # back in the organic results
         elif cat and int(iid) < floor_id:
             continue                           # bumped old listing, past the age limit
         elif iid not in st["sold"]:
@@ -881,11 +918,14 @@ def mode_plan(indir: str, out: str) -> int:
             v["first_seen"] = prior.get("first_seen") or now
             v["last_seen"] = now
             v["last_check"] = 0
+            if promo:
+                v["promo_at"] = now
             st["tracked"][iid] = v
 
     st["age_limit_days"] = AGE_LIMIT_DAYS
     st["pending"] = {"at": now, "seen": len(seen_now),
-                     "absent": len(absent_set), "due": len(picked)}
+                     "absent": len(absent_set), "due": len(picked),
+                     "promo_seen": promo_seen, "promo_checks": len(promo_q)}
     if cat:
         st["pending"].update(discovery="category", aged_by_id=aged, bands_split=split,
                              dropped_late=dropped,
@@ -893,7 +933,8 @@ def mode_plan(indir: str, out: str) -> int:
     save_state(st)
     json.dump(queue, open(out, "w"), separators=(",", ":"))
     print(f"tracking {len(st['tracked']):,}, absent {len(absent_set):,} "
-          f"(all queued), rotation {min(len(rot), ROTATE_MAX):,}, "
+          f"(all queued), promoted seen {promo_seen:,}, promoted checks {len(promo_q):,}, "
+          f"rotation {min(len(rot), ROTATE_MAX):,}, "
           f"queued {len(queue):,}", flush=True)
     return 0
 
@@ -999,6 +1040,8 @@ def mode_apply(indir: str) -> int:
             if rec is None:
                 continue
             rec["last_check"] = now
+            if v == "live":
+                rec["live_at"] = now          # a lower bound for a later sale time
             if v == "live" and r.get("absent"):
                 # Live, yet not in any feed we read: outside what discovery
                 # sees (another category, an unsearched brand id). After
@@ -1021,7 +1064,8 @@ def mode_apply(indir: str) -> int:
                 t = time_of(int(iid), pts)
                 timing = {} if not t else {
                     "up_t": int(t),
-                    "sold_h_min": round(max(0, rec.get("last_seen", now) - t) / 3600, 1),
+                    "sold_h_min": round(max(0, max(rec.get("last_seen", 0),
+                                                   rec.get("live_at", 0)) - t) / 3600, 1),
                     "sold_h_max": round((now - t) / 3600, 1)}
                 st["sold"][iid] = {**rec, "sold_seen": now,
                                    "age_at_sale": r.get("age_days"),
@@ -1057,7 +1101,8 @@ def mode_apply(indir: str) -> int:
                          "checked": sum(verdicts.values()),
                          "verdicts": verdicts, "split": split,
                          **{k: p[k] for k in ("discovery", "aged_by_id", "bands_split",
-                                              "overfull", "dropped_late") if k in p}})
+                                              "overfull", "dropped_late", "promo_seen",
+                                              "promo_checks") if k in p}})
     save_state(st)
     print("verdicts:", verdicts, flush=True)
     for o in ("absent", "rotation"):

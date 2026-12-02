@@ -115,8 +115,13 @@ BANDS_PER_CYCLE = int(os.environ.get("VT_BANDS_PER_CYCLE", "0"))
 # missing twice and checked before the listing leaves the window. Each sale
 # records its upload-to-sale hours from the listing id (sold_h_min/max), so
 # "within 3 days" is an exact filter, not this window.
-SALE_WINDOW_DAYS = 3.0
-AGE_LIMIT_DAYS = float(os.environ.get("VT_AGE_LIMIT_DAYS", "3.5"))
+#
+# 2026-12-02: widened to 7 days on the owner's request. ~25% more sales (the
+# day-4-to-7 tail), ~2x the listings watched (~21k) and search pages per
+# sweep; still about a third of the request volume that ran without refusals
+# through November.
+SALE_WINDOW_DAYS = 7.0
+AGE_LIMIT_DAYS = float(os.environ.get("VT_AGE_LIMIT_DAYS", "7.5"))
 # Category discovery went live in this cycle with a 60-day floor. Listings it
 # admitted that were already past the window when first seen were never
 # watched inside it; they are dropped, not archived as history.
@@ -167,7 +172,7 @@ SPLIT_TARGET = int(os.environ.get("VT_SPLIT_TARGET", "600"))
 MAX_SPLIT = 24
 # A discovery shard stops starting new bands after this many minutes, so it
 # writes what it read before the job's own timeout kills it with nothing.
-DISCOVER_MIN = float(os.environ.get("VT_DISCOVER_MIN", "36"))
+DISCOVER_MIN = float(os.environ.get("VT_DISCOVER_MIN", "20"))
 
 
 def price_params(lo, hi) -> list:
@@ -239,6 +244,27 @@ def shoe_units(bands: dict, brands: list) -> list:
     return units
 
 
+def unit_key(brand: str, root: str, lo) -> str:
+    return f"{brand}|{root}|{lo}"
+
+
+def deal(units: list, pages: dict, shards: int) -> list:
+    """Split the bands into `shards` lists of near-equal work.
+
+    Work is the pages each band took last cycle (2 if unknown, e.g. just
+    split). Heaviest first, each to the least-loaded shard: every shard runs
+    this same deterministic deal and keeps its own list. Dealing in turn
+    instead left the busiest runner with twice the average.
+    """
+    cost = [pages.get(unit_key(*u[:3]), 2) or 1 for u in units]
+    out, load = [[] for _ in range(shards)], [0] * shards
+    for i in sorted(range(len(units)), key=lambda i: (-cost[i], i)):
+        k = min(range(shards), key=lambda j: (load[j], j))
+        load[k] += cost[i]
+        out[k].append(units[i])
+    return out
+
+
 def band_sweep(s, ids: list, root: str, lo, hi, floor_id: int):
     """One brand's shoes in one category and price band, down to floor_id.
 
@@ -260,6 +286,7 @@ def band_sweep(s, ids: list, root: str, lo, hi, floor_id: int):
         r = get(s, "https://www.vinted.it/catalog", params=base + [("page", page)])
         if r is None or r.status_code != 200:
             break
+        found["_pages"] = page
         cs = cards(r.text)
         organic = sorted((c["id"] for c in cs if not c["promoted"]), reverse=True)
         for c in cs:
@@ -691,19 +718,20 @@ def discover_category(shard: int, shards: int, out: str, cyc: int) -> int:
     floor_id = age_floor(st, time.time())
     ids_of = json.load(open(SHOE_BRANDS))
     bands = json.load(open(SHOE_BANDS))
-    units = [u for i, u in enumerate(shoe_units(bands, list(ids_of))) if i % shards == shard]
+    units = deal(shoe_units(bands, list(ids_of)), bands.get("_pages", {}), shards)[shard]
     if units:
         off = cyc % len(units)
         units = units[off:] + units[:off]
     print(f"discover shard {shard}/{shards}: {len(units)} bands (category), "
           f"age floor id {floor_id}", flush=True)
-    s, found, swept, over = session(), {}, {}, {}
+    s, found, swept, over, pages = session(), {}, {}, {}, {}
     deadline, done, t0 = time.time() + DISCOVER_MIN * 60, 0, time.time()
     for b, root, lo, hi in units:
         if time.time() > deadline:
             print(f"  time limit: {len(units) - done} bands left for next cycle", flush=True)
             break
         f, span, ov = band_sweep(s, ids_of[b], root, lo, hi, floor_id)
+        pages[unit_key(b, root, lo)] = f.pop("_pages", 0)
         for iid, v in f.items():
             v["brand"] = b
             found[iid] = v
@@ -717,7 +745,7 @@ def discover_category(shard: int, shards: int, out: str, cyc: int) -> int:
             print(f"  stopped: {'blocked' if PACE.blocked else 'request budget'}, "
                   f"{len(units) - done} bands left", flush=True)
             break
-    json.dump({"found": found, "swept": swept, "overfull": over,
+    json.dump({"found": found, "swept": swept, "overfull": over, "pages": pages,
                "floor_id": floor_id}, open(out, "w"), separators=(",", ":"))
     print(f"shard {shard}: {len(found):,} listings, {done}/{len(units)} bands, "
           f"{sum(len(v) for v in over.values())} overfull, {PACE.count} requests, "
@@ -729,7 +757,7 @@ def mode_plan(indir: str, out: str) -> int:
     """Merge shard discoveries into state and decide what to check."""
     st, now = load_state(), int(time.time())
     st["cycle"] += 1
-    seen_now, swept, overfull = {}, {}, {}
+    seen_now, swept, overfull, pages = {}, {}, {}, {}
     for fn in sorted(os.listdir(indir)):
         if fn.endswith(".json"):
             d = json.load(open(os.path.join(indir, fn)))
@@ -739,6 +767,7 @@ def mode_plan(indir: str, out: str) -> int:
                 swept.setdefault(b, []).extend(v)
             for b, v in d.get("overfull", {}).items():
                 overfull.setdefault(b, []).extend(v)
+            pages.update(d.get("pages", {}))
     print(f"total distinct discovered: {len(seen_now):,}", flush=True)
     cat = any(v and len(v[0]) == 4 for v in swept.values())
     floor_id, aged, split = 0, 0, 0
@@ -775,12 +804,15 @@ def mode_plan(indir: str, out: str) -> int:
             st["archive"][i] = {**rec, "final": "aged_out", "at": now, "aged_by": "id",
                                 "age_days": round((now - t) / 86400, 1) if t else None}
             aged += 1
-        # A band that filled past what Vinted will serve splits itself.
+        # A band that filled past what Vinted will serve splits itself; every
+        # band's page count is kept so discovery can share the work evenly.
+        bands = json.load(open(SHOE_BANDS))
         if any(overfull.values()):
-            bands = json.load(open(SHOE_BANDS))
             split = sum(split_bands(bands, b, ov) for b, ov in overfull.items())
-            if split:
-                json.dump(bands, open(SHOE_BANDS, "w"), indent=1)
+        if pages:
+            bands["_pages"] = {**bands.get("_pages", {}), **pages}
+        if split or pages:
+            json.dump(bands, open(SHOE_BANDS, "w"), indent=1)
         if seen_now:
             top = max(int(i) for i in seen_now)
             st["id_clock"] = (st.get("id_clock") or [])[-300:] + [[now, top]]

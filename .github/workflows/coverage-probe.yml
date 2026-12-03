@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       script:
-        description: 'coverage_probe or promoted_probe'
+        description: 'coverage_probe, promoted_probe or collab_probe'
         default: 'coverage_probe'
 
 permissions: { contents: read }

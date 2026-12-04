@@ -53,6 +53,11 @@ on:
   schedule:
     - cron: '*/30 * * * *'
   workflow_dispatch:
+    inputs:
+      report:
+        description: 'Send the daily Telegram digest now, whatever the clock says'
+        type: boolean
+        default: false
 
 concurrency: { group: vinted-track, cancel-in-progress: false }
 permissions: { contents: write }
@@ -205,6 +210,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { path: verdicts, pattern: 'verdicts-*', merge-multiple: true }
       - run: python scripts/vinted_track.py --mode apply --in verdicts
+      # Once a day (first cycle at or after 10:00 Rome) a sales digest goes to
+      # the same Telegram recipients as the Vestiaire one. Never blocks the save.
+      - name: Daily digest
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/vinted_daily.py ${{ inputs.report && '--force' || '' }}
       # Once a day the state also goes to main: a backup outside the release,
       # and the copy that scripts on the cluster read from git.
       - name: Persist verdicts

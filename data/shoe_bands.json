@@ -63,6 +63,7 @@
  "Christian Louboutin": {
   "16": [
    0,
+   200,
    290,
    390,
    null
@@ -85,6 +86,7 @@
  "Dior": {
   "16": [
    0,
+   250,
    null
   ],
   "1231": [
@@ -147,6 +149,7 @@
  "Valentino": {
   "16": [
    0,
+   130,
    null
   ],
   "1231": [
@@ -206,16 +209,16 @@
   "Gucci|16|0": 4,
   "Gucci|2985|0": 3,
   "Chanel|2985|0": 3,
-  "Hermes|2985|0": 3,
+  "Hermes|2985|0": 2,
   "Christian Louboutin|2985|0": 3,
   "Dior|2985|0": 2,
   "Prada|1231|0": 3,
   "Saint Laurent|1231|0": 3,
   "Valentino|1231|0": 5,
-  "Golden Goose|1231|0": 8,
+  "Golden Goose|1231|0": 9,
   "Bottega Veneta|2985|0": 2,
   "Gucci|16|150": 6,
-  "Gucci|2990|0": 2,
+  "Gucci|2990|0": 1,
   "Chanel|2990|0": 1,
   "Hermes|2990|0": 2,
   "Christian Louboutin|2990|0": 1,
@@ -227,18 +230,18 @@
   "Bottega Veneta|2990|0": 1,
   "Gucci|16|280": 6,
   "Chanel|16|0": 4,
-  "Hermes|16|0": 5,
-  "Christian Louboutin|16|0": 6,
-  "Dior|16|0": 8,
+  "Hermes|16|0": 4,
+  "Christian Louboutin|16|0": 4,
+  "Dior|16|0": 5,
   "Prada|16|0": 6,
-  "Prada|2990|0": 1,
+  "Prada|2990|0": 2,
   "Saint Laurent|2990|0": 1,
   "Valentino|2990|0": 1,
   "Golden Goose|2990|0": 1,
   "Dior|1231|0": 4,
   "Prada|16|140": 7,
   "Saint Laurent|16|0": 3,
-  "Valentino|16|0": 9,
+  "Valentino|16|0": 4,
   "Golden Goose|16|0": 3,
   "Bottega Veneta|16|0": 6,
   "Gucci|1231|0": 6,
@@ -249,20 +252,23 @@
   "Christian Louboutin|16|290": 3,
   "Prada|16|250": 7,
   "Saint Laurent|16|200": 6,
-  "Prada|1231|120": 7,
-  "Golden Goose|16|150": 6,
-  "Golden Goose|16|250": 6,
+  "Prada|1231|120": 8,
+  "Golden Goose|16|150": 5,
+  "Golden Goose|16|250": 7,
   "Prada|16|80": 4,
   "Christian Louboutin|1231|250": 3,
   "Prada|16|100": 4,
   "Christian Louboutin|1231|150": 2,
-  "Gucci|16|380": 6,
+  "Gucci|16|380": 5,
   "Saint Laurent|16|110": 3,
   "Gucci|16|200": 6,
   "Golden Goose|16|100": 3,
   "Gucci|16|89": 6,
-  "Chanel|16|390": 5,
+  "Chanel|16|390": 4,
   "Christian Louboutin|16|390": 4,
-  "Prada|1231|70": 4
+  "Prada|1231|70": 4,
+  "Dior|16|250": 5,
+  "Christian Louboutin|16|200": 3,
+  "Valentino|16|130": 5
  }
 }

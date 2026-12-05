@@ -101,10 +101,28 @@ if [[ -f "$LAST" ]]; then
   fi
 fi
 
-if "$GH" workflow run "$WORKFLOW" >/dev/null 2>&1; then
+# 2026-12-04/05: 6 of ~50 dispatches failed in alternating slots, each costing
+# a whole 30-minute cycle, and stderr was thrown away so the reason was lost.
+# Now the error is logged and one retry follows 30 s later - unless GitHub
+# created the run anyway (it did on 2026-11-06), which a retry would double.
+dispatch() { "$GH" workflow run "$WORKFLOW" 2>&1 >/dev/null; }
+oneline() { tr '\n' ' ' <<< "$1" | cut -c1-240; }
+before=$(date +%s)
+if err=$(dispatch); then
   touch "$LAST"
   log "dispatched"
+  exit 0
+fi
+log "dispatch FAILED: $(oneline "$err")"
+sleep 30
+newest=$("$GH" run list --workflow="$WORKFLOW" --limit 1 --json createdAt -q '.[0].createdAt' 2>/dev/null)
+if [[ -n "$newest" ]] && (( $(date -d "$newest" +%s) >= before - 5 )); then
+  touch "$LAST"
+  log "run exists despite the error - not retrying"
+elif err=$(dispatch); then
+  touch "$LAST"
+  log "dispatched on retry"
 else
-  log "dispatch FAILED"
+  log "retry FAILED: $(oneline "$err")"
   exit 1
 fi

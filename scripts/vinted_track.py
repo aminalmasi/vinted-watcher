@@ -20,7 +20,7 @@ every IP now, including a datacenter one, so it is gone rather than blocked.
 Actions reads these pages unproxied, so this costs no proxy credit.
 """
 from __future__ import annotations
-import json, math, os, random, re, sys, time
+import html, json, math, os, random, re, sys, time
 import requests
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -577,6 +577,63 @@ def parse_age_days(text: str) -> float | None:
     return None
 
 
+def _attributes(html: str) -> dict:
+    """The attribute block: Condizioni, Taglia, Colore, Materiale, Caricato."""
+    out = {}
+    for m in re.finditer(r'data-testid="item-attributes-([a-z_]+)"', html):
+        start = html.find(">", m.end()) + 1
+        seg = html[start:start + 900]
+        parts = [x.strip() for x in re.sub(r"<[^>]+>", "|", seg).split("|") if x.strip()]
+        if len(parts) >= 2:
+            out[m.group(1)] = parts[1]
+    return out
+
+
+def page_extra(raw: str) -> dict:
+    """What a sold listing's page still shows, for the photo dataset.
+
+    Read off the page the sale check already loaded, so it costs no request.
+    The FIRST "photos":[ array is the listing's own; later ones belong to the
+    seller's other items and "similar" suggestions (a regex over every f800
+    URL on the page, as archive_sold.py did, mixes them in). Parser shared
+    with vinted-assistant's detail().
+    """
+    t = raw.replace('\\"', '"')
+
+    def num(key, cast=int):
+        m = re.search(r'"' + key + r'":"?([\d.]+)', t)
+        try:
+            return cast(m.group(1)) if m else None
+        except ValueError:
+            return None
+
+    photos = []
+    m = re.search(r'"photos":\[', t)
+    if m:
+        try:
+            arr, _ = json.JSONDecoder().raw_decode(t, m.end() - 1)
+            photos = [p["url"] for p in arr if isinstance(p, dict) and p.get("url")]
+        except ValueError:
+            pass
+    desc = None
+    m = re.search(r'"description":"((?:[^"\\]|\\.){0,4000})"', t)
+    if m:
+        try:
+            desc = json.loads('"' + m.group(1) + '"')
+        except ValueError:
+            desc = m.group(1)
+    # The first "title" key in the page JSON can belong to anything; the
+    # og:title meta tag is the listing's own.
+    m = re.search(r'<meta\s+property="og:title"\s+content="([^"]*)"', raw)
+    title = html.unescape(m.group(1)) if m else None
+    a = _attributes(raw)
+    return {"photos": photos[:20], "title": title, "description": desc,
+            "brand_id": num("brand_id"), "catalog_id": num("catalog_id"),
+            "likes": num("favourite_count"), "condition": a.get("status"),
+            "size": a.get("size"), "color": a.get("color"),
+            "material": a.get("material")}
+
+
 def check_state(s, iid, slug):
     """Direct read of the listing's state - no inference."""
     r = get(s, f"https://www.vinted.it/items/{iid}-{slug}")
@@ -617,6 +674,7 @@ def check_state(s, iid, slug):
         return "unknown", det
     if can.group(1) == "true":
         return "live", det
+    det["extra"] = page_extra(t)
     return ("reserved" if det["reserved"] else "sold"), det
 
 
@@ -893,6 +951,7 @@ def mode_plan(indir: str, out: str) -> int:
              for i in picked]
 
     promo_seen = 0
+    new_rows = []                              # first photo of each new listing
     for iid, v in seen_now.items():
         v.pop("title", None)
         v.pop("likes", None)                   # state size: ~50k tracked rows
@@ -921,6 +980,8 @@ def mode_plan(indir: str, out: str) -> int:
             if promo:
                 v["promo_at"] = now
             st["tracked"][iid] = v
+            if not prior and v.get("img"):
+                new_rows.append({"id": iid, "img": v["img"]})
 
     st["age_limit_days"] = AGE_LIMIT_DAYS
     st["pending"] = {"at": now, "seen": len(seen_now),
@@ -932,10 +993,14 @@ def mode_plan(indir: str, out: str) -> int:
                              overfull=sum(len(v) for v in overfull.values()))
     save_state(st)
     json.dump(queue, open(out, "w"), separators=(",", ":"))
+    # For the photo archive job: new listings' first photo. Ids and CDN links
+    # only, the same as the public state already holds.
+    json.dump(new_rows, open(os.path.join(os.path.dirname(out) or ".", "new.json"), "w"),
+              separators=(",", ":"))
     print(f"tracking {len(st['tracked']):,}, absent {len(absent_set):,} "
           f"(all queued), promoted seen {promo_seen:,}, promoted checks {len(promo_q):,}, "
           f"rotation {min(len(rot), ROTATE_MAX):,}, "
-          f"queued {len(queue):,}", flush=True)
+          f"queued {len(queue):,}, new {len(new_rows):,}", flush=True)
     return 0
 
 
@@ -944,7 +1009,7 @@ def _run_checks(items: list, label: str, out: str) -> int:
     s = session()
     ip = public_ip(s)
     started, deadline = time.time(), time.time() + BUDGET_MIN * 60
-    res = {}
+    res, extra = {}, {}
     for n, item in enumerate(items):
         if time.time() > deadline:
             print(f"  budget reached - {len(items) - n} deferred", flush=True)
@@ -959,9 +1024,19 @@ def _run_checks(items: list, label: str, out: str) -> int:
                            "gone_h": item.get("gone_h", 0.0),
                            "age_days": det.get("age_days"),
                            "availability": det.get("availability")}
+        x = det.get("extra")
+        if x:
+            # ids only in the public verdicts; photos and seller text go to a
+            # separate file the workflow encrypts before it leaves the runner.
+            res[item["id"]].update({k: x.get(k) for k in ("brand_id", "catalog_id", "likes")})
+            extra[item["id"]] = {"v": v, **x}
     json.dump({"_meta": {"ip": ip, "requests": PACE.count,
                          "throttled": PACE.throttled}, **res},
               open(out, "w"), separators=(",", ":"))
+    if extra:
+        d, b = os.path.split(out)
+        xout = os.path.join(d, "extra-" + b.replace("verdicts-", "", 1))
+        json.dump(extra, open(xout, "w"), ensure_ascii=False, separators=(",", ":"))
     print(f"{label}: {len(res)} checked in {(time.time()-started)/60:.0f} min, "
           f"{PACE.count} requests, final gap {PACE.gap:.1f}s, "
           f"{PACE.throttled} throttled, ip={ip}", flush=True)
@@ -1070,7 +1145,11 @@ def mode_apply(indir: str) -> int:
                 st["sold"][iid] = {**rec, "sold_seen": now,
                                    "age_at_sale": r.get("age_days"),
                                    "availability": r.get("availability"),
-                                   "was_absent": bool(r.get("absent")), **timing}
+                                   "was_absent": bool(r.get("absent")), **timing,
+                                   # which brand id it was filed under: plain
+                                   # Valentino vs Garavani, collaborations
+                                   **{k: r[k] for k in ("brand_id", "catalog_id", "likes")
+                                      if r.get(k) is not None}}
                 st["archive"][iid] = {**rec, "final": "sold", "at": now}
                 st["tracked"].pop(iid, None)
             elif v == "deleted":

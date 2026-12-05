@@ -131,6 +131,10 @@ jobs:
       - run: python scripts/vinted_track.py --mode plan --in found --out queue.json
       - uses: actions/upload-artifact@v4
         with: { name: queue, path: queue.json }
+      # New listings' first-photo links, for the photos job (public anyway:
+      # the same ids and CDN links the state holds).
+      - uses: actions/upload-artifact@v4
+        with: { name: new, path: new.json, if-no-files-found: ignore }
       # Newly discovered listings are state too; losing them would mean
       # rediscovering the whole corpus next cycle. Saved as a release asset
       # (2026-12-02): committing it every cycle grew the repository ~0.45 MB
@@ -163,6 +167,21 @@ jobs:
         with:
           name: verdicts-${{ matrix.shard }}
           path: verdicts-${{ matrix.shard }}.json
+      # Sold pages' photos and seller text: encrypted before they leave the
+      # runner, because this repository's artifacts are public.
+      - name: Seal page details
+        env: { ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}' }
+        run: |
+          f=extra-${{ matrix.shard }}.json
+          [ -f "$f" ] || exit 0
+          if [ -z "$ARCHIVE_KEY" ]; then echo "no ARCHIVE_KEY - page details dropped"; rm -f "$f"; exit 0; fi
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:ARCHIVE_KEY -in "$f" -out "$f.enc" && rm -f "$f"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extra-${{ matrix.shard }}
+          path: extra-${{ matrix.shard }}.json.enc
+          if-no-files-found: ignore
+          retention-days: 3
 
   # A shard that drew a bad address is refused after ~100 requests and defers
   # the rest of its slice. This job runs afterwards on its OWN runner, so it
@@ -192,6 +211,21 @@ jobs:
           --in verdicts --out verdicts-rescue.json
       - uses: actions/upload-artifact@v4
         with: { name: verdicts-rescue, path: verdicts-rescue.json }
+      # Sold pages' photos and seller text: encrypted before they leave the
+      # runner, because this repository's artifacts are public.
+      - name: Seal page details
+        env: { ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}' }
+        run: |
+          f=extra-rescue.json
+          [ -f "$f" ] || exit 0
+          if [ -z "$ARCHIVE_KEY" ]; then echo "no ARCHIVE_KEY - page details dropped"; rm -f "$f"; exit 0; fi
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:ARCHIVE_KEY -in "$f" -out "$f.enc" && rm -f "$f"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extra-rescue
+          path: extra-rescue.json.enc
+          if-no-files-found: ignore
+          retention-days: 3
 
   apply:
     needs: [check, rescue]
@@ -234,3 +268,59 @@ jobs:
               git pull --rebase -X theirs --autostash origin main || git rebase --abort || true
               git push origin main; }
           fi
+
+  # Photo archive for the sold-shoe dataset (2026-12-05). New listings: first
+  # photo, shrunk. Sold listings: every photo plus the page details the sale
+  # check already read. Only the image CDN is fetched here - no vinted.it
+  # page - and nothing runs on the cluster, which just downloads the sealed
+  # pack later (scheduler/pull_photos.sh).
+  photos:
+    needs: apply
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests pillow
+      - run: bash scripts/track_state.sh load
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: new }
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { path: sealed, pattern: 'extra-*', merge-multiple: true }
+      - name: Open page details
+        env: { ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}' }
+        run: |
+          mkdir -p extras
+          for f in sealed/*.enc; do
+            [ -e "$f" ] || continue
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -d -pass env:ARCHIVE_KEY -in "$f" -out "extras/$(basename "$f" .enc)" \
+              || echo "could not open $(basename "$f")"
+          done
+      # Until the ARCHIVE_KEY secret exists nothing is fetched or uploaded.
+      - name: Fetch photos
+        env: { ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}' }
+        run: |
+          [ -n "$ARCHIVE_KEY" ] || { echo "no ARCHIVE_KEY secret yet - photo archive skipped"; exit 0; }
+          python scripts/photo_archive.py --new new.json --extras extras --out pack
+      - name: Seal the pack
+        env: { ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}' }
+        run: |
+          [ -n "$ARCHIVE_KEY" ] && [ -d pack ] || exit 0
+          tar -cf pack.tar pack
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:ARCHIVE_KEY -in pack.tar -out photos.tar.enc
+          rm -rf pack pack.tar extras sealed
+          echo "pack $(du -h photos.tar.enc | cut -f1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photos
+          path: photos.tar.enc
+          if-no-files-found: ignore
+          retention-days: 7
+          compression-level: 0

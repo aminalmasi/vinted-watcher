@@ -2,6 +2,7 @@
  "Gucci": {
   "16": [
    0,
+   60,
    89,
    150,
    200,
@@ -206,7 +207,7 @@
  },
  "_pages": {
   "Bottega Veneta|1231|0": 2,
-  "Gucci|16|0": 4,
+  "Gucci|16|0": 3,
   "Gucci|2985|0": 3,
   "Chanel|2985|0": 3,
   "Hermes|2985|0": 2,
@@ -214,11 +215,11 @@
   "Dior|2985|0": 2,
   "Prada|1231|0": 3,
   "Saint Laurent|1231|0": 3,
-  "Valentino|1231|0": 5,
-  "Golden Goose|1231|0": 9,
+  "Valentino|1231|0": 6,
+  "Golden Goose|1231|0": 8,
   "Bottega Veneta|2985|0": 2,
   "Gucci|16|150": 6,
-  "Gucci|2990|0": 1,
+  "Gucci|2990|0": 2,
   "Chanel|2990|0": 1,
   "Hermes|2990|0": 2,
   "Christian Louboutin|2990|0": 1,
@@ -230,7 +231,7 @@
   "Bottega Veneta|2990|0": 1,
   "Gucci|16|280": 6,
   "Chanel|16|0": 4,
-  "Hermes|16|0": 4,
+  "Hermes|16|0": 5,
   "Christian Louboutin|16|0": 4,
   "Dior|16|0": 5,
   "Prada|16|0": 6,
@@ -248,7 +249,7 @@
   "Chanel|1231|0": 1,
   "Hermes|1231|0": 2,
   "Christian Louboutin|1231|0": 2,
-  "Gucci|1231|180": 6,
+  "Gucci|1231|180": 7,
   "Christian Louboutin|16|290": 3,
   "Prada|16|250": 7,
   "Saint Laurent|16|200": 6,
@@ -259,7 +260,7 @@
   "Christian Louboutin|1231|250": 3,
   "Prada|16|100": 4,
   "Christian Louboutin|1231|150": 2,
-  "Gucci|16|380": 5,
+  "Gucci|16|380": 6,
   "Saint Laurent|16|110": 3,
   "Gucci|16|200": 6,
   "Golden Goose|16|100": 3,
@@ -267,8 +268,9 @@
   "Chanel|16|390": 4,
   "Christian Louboutin|16|390": 4,
   "Prada|1231|70": 4,
-  "Dior|16|250": 5,
+  "Dior|16|250": 6,
   "Christian Louboutin|16|200": 3,
-  "Valentino|16|130": 5
+  "Valentino|16|130": 6,
+  "Gucci|16|60": 3
  }
 }

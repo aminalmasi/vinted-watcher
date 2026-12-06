@@ -102,15 +102,22 @@ def main() -> int:
                     extras.update(json.load(open(os.path.join(a.extras, fn))))
                 except (OSError, ValueError):
                     pass
-    n_sold = 0
+    # This cycle's apply time: a listing whose photos_at is older was already
+    # photographed in an earlier pack, so only its page details and timing go
+    # into the meta row (the sold row carries the time-to-sale) - no CDN fetch.
+    this_cycle = (st.get("events") or [{}])[-1].get("at") or 0
+    n_sold = n_repeat = 0
     for iid, x in extras.items():
         if not budget_left():
             break
         rec = st.get("sold", {}).get(iid) or st.get("tracked", {}).get(iid) or {}
+        repeat = bool(rec.get("photos_at")) and rec["photos_at"] < this_cycle - 1
+        n_repeat += repeat
         saved = []
         d = os.path.join(a.out, "sold", iid)
-        os.makedirs(d, exist_ok=True)
-        for i, u in enumerate(x.get("photos") or [], 1):
+        if not repeat:
+            os.makedirs(d, exist_ok=True)
+        for i, u in enumerate([] if repeat else (x.get("photos") or []), 1):
             if not budget_left():
                 break
             b = fetch(s, u)
@@ -123,10 +130,11 @@ def main() -> int:
             saved.append(name)
         n_sold += 1
         row = {"id": iid, "kind": x.get("v", "sold"), "at": int(time.time()),
-               "files": saved, **{k: v for k, v in x.items() if k not in ("v",)},
+               "files": saved, **({"photos_earlier": True} if repeat else {}),
+               **{k: v for k, v in x.items() if k not in ("v",)},
                **{k: rec.get(k) for k in ("brand", "root", "price", "slug", "first_seen",
                                           "up_t", "sold_seen", "sold_h_min", "sold_h_max",
-                                          "promo_at") if rec.get(k) is not None}}
+                                          "promo_at", "photos_at") if rec.get(k) is not None}}
         meta.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     n_new = 0
@@ -157,7 +165,8 @@ def main() -> int:
                               ensure_ascii=False) + "\n")
     meta.close()
     left = len(rows) - tried
-    print(f"photo archive: {n_sold} sold/reserved listings, {n_new} new-listing thumbnails, "
+    print(f"photo archive: {n_sold} sold/reserved listings ({n_repeat} already photographed), "
+          f"{n_new} new-listing thumbnails, "
           f"{n_img} image requests, {n_fail} failed"
           + (f", {left} new listings not reached" if left > 0 else ""), flush=True)
     return 0

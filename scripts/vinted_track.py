@@ -1128,6 +1128,13 @@ def mode_apply(indir: str) -> int:
                 rec["live_absent"] = rec.get("live_absent", 0) + 1
                 if rec["live_absent"] >= (OUTSIDE_AFTER if rec.get("root") else 1):
                     rec["outside"] = True
+            if v in ("sold", "reserved") and not rec.get("photos_at"):
+                # The photo archive fetches a listing's photos once: on the
+                # first cycle that finds it reserved or sold. A reserved
+                # listing stays tracked and is re-checked every cycle, and
+                # without this mark its photos were fetched again each time
+                # (876 photo sets for 303 listings on the first day).
+                rec["photos_at"] = now
             if v == "sold":
                 # age_days is read off the very page that confirmed the sale,
                 # so it is days-from-upload-to-sold: the actual time to sell,

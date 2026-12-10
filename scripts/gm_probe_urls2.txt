@@ -1,0 +1,11 @@
+# Garment-measure probe, round 2 (direct requests only; sites that refuse Actions are dropped)
+# Uniqlo US commerce API: product details / SKUs (looking for per-size garment measurements + model size)
+https://www.uniqlo.com/us/api/commerce/v5/en/products/E465193-000/price-groups/00/details?includeModelSize=true&httpFailure=true
+https://www.uniqlo.com/us/api/commerce/v5/en/products/E465193-000/price-groups/00/l2s?withPrices=true&withStocks=true&httpFailure=true
+https://www.uniqlo.com/us/api/commerce/v5/en/products?path=%2C%2C%2C&limit=5&offset=0
+https://www.uniqlo.com/us/en/size/465193_size.html
+# Used-clothing shops that measure every item
+https://www.2ndstreet.jp/search?keyword=%E3%82%B8%E3%83%BC%E3%83%B3%E3%82%BA
+https://www.ragtag.jp/
+https://www.thredup.com/women/jeans
+https://www.sellpy.com/search?query=jeans

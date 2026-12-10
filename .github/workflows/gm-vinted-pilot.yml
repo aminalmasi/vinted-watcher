@@ -1,0 +1,91 @@
+name: gm-vinted-pilot
+# Garment-measure dataset: Vinted listings (all photos + page details) for the
+# measurement evaluation sets. Manual only.
+#
+# plan  : one runner reads catalog pages (IT/DE/FR x 12 category groups x
+#         {newest-first, measurement-word search}) and picks listings.
+# pages : ONE runner reads the item pages at 5-7 s per request. Vinted refuses
+#         GitHub's runners together, not one by one, so more runners would eat
+#         into the live sold-tracker's allowance.
+# photos: image CDN only (no vinted.* page requests), 3 runners in parallel.
+# Every output is sealed with ARCHIVE_KEY before upload (public repository).
+on:
+  workflow_dispatch:
+    inputs:
+      per_cell:
+        description: 'Listings per (market, group, arm) cell; 28 -> ~2,000 total'
+        default: '28'
+      markets:
+        description: 'Comma-separated markets'
+        default: 'it,de,fr'
+concurrency: { group: gm-vinted-pilot, cancel-in-progress: false }
+permissions: { contents: read }
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - run: >
+          python scripts/gm_vinted_pilot.py --mode plan --out queue.json
+          --per-cell ${{ inputs.per_cell }} --markets ${{ inputs.markets }}
+      - uses: actions/upload-artifact@v4
+        with: { name: gm-queue, path: queue.json, retention-days: 7 }
+
+  pages:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GM_BUDGET_MIN: '330'
+      ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - uses: actions/download-artifact@v4
+        with: { name: gm-queue }
+      - run: python scripts/gm_vinted_pilot.py --mode pages --queue queue.json --out pages-0.jsonl
+      - name: Seal
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:ARCHIVE_KEY -in pages-0.jsonl -out pages-0.jsonl.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: gm-pages, path: pages-0.jsonl.enc, retention-days: 7 }
+
+  photos:
+    needs: pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { shard: [0, 1, 2] }
+    env:
+      ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - uses: actions/download-artifact@v4
+        with: { name: gm-pages, path: pages }
+      - name: Open pages
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:ARCHIVE_KEY -in pages/pages-0.jsonl.enc -out pages/pages-0.jsonl
+          rm pages/pages-0.jsonl.enc
+      - run: >
+          python scripts/gm_vinted_pilot.py --mode photos --pages pages
+          --shard ${{ matrix.shard }} --shards 3 --out photos
+      - name: Seal
+        run: |
+          tar -cf photos.tar photos
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:ARCHIVE_KEY -in photos.tar -out photos-${{ matrix.shard }}.tar.enc
+          rm -rf photos photos.tar pages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gm-photos-${{ matrix.shard }}
+          path: photos-${{ matrix.shard }}.tar.enc
+          retention-days: 7

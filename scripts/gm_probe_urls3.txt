@@ -1,0 +1,26 @@
+# Garment-measure probe, round 3: shops not yet tried (direct requests; robots.txt respected)
+# Brands that publish garment measurements per size
+https://www.musinsa.com/
+https://global.musinsa.com/
+https://www.carhartt-wip.com/en/men-t-shirts
+https://www.nudiejeans.com/products.json?limit=5
+https://www.nudiejeans.com/
+https://www.asket.com/products.json?limit=5
+https://www.asket.com/
+https://www.cos.com/en-au/_sizeguides/garment-measurements/jackets
+https://www2.hm.com/en_gb/men/shop-by-product/t-shirts-and-tanks.html
+https://www.zara.com/uk/en/man-tshirts-l855.html
+https://shop.mango.com/gb/en
+https://www.arket.com/en/
+https://colorfulstandard.com/products.json?limit=5
+https://representclo.com/products.json?limit=5
+https://pangaia.com/products.json?limit=5
+https://www.dailypaperclothing.com/products.json?limit=5
+# Vintage shops that measure every one-off item (Shopify product feed)
+https://www.rokit.co.uk/products.json?limit=250
+https://domno-vintage.com/products.json?limit=250
+https://www.taros-wish.com/products.json?limit=250
+https://bragvintage.com/products.json?limit=250
+https://wycovintage.com/products.json?limit=250
+https://frankiecollective.ca/products.json?limit=250
+https://www.imparfaite.com/products.json?limit=250

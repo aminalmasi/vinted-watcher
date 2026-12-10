@@ -21,6 +21,9 @@ import re
 import sys
 import time
 
+import urllib.parse
+import urllib.robotparser
+
 import requests
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -30,6 +33,34 @@ HEAD = {"User-Agent": UA,
         "Accept-Language": "it-IT,it;q=0.9,en;q=0.8"}
 VINTED_GAP = (5.0, 7.0)     # same pacing as the tracker's discovery
 OTHER_GAP = (2.0, 3.5)
+
+
+_ROBOTS: dict = {}
+
+
+def allowed(s, url: str) -> tuple[bool, str]:
+    """robots.txt for this host, fetched once (same rules as urllib.robotparser:
+    401/403 on robots.txt = disallow all, other 4xx = allow all)."""
+    host = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(url))
+    if host not in _ROBOTS:
+        rp = urllib.robotparser.RobotFileParser()
+        try:
+            r = s.get(host + "/robots.txt", timeout=30)
+            code = r.status_code
+        except requests.RequestException:
+            code, r = None, None
+        if code == 200:
+            rp.parse(r.text.splitlines())
+            _ROBOTS[host] = (rp, "robots ok")
+        elif code in (401, 403):
+            rp.disallow_all = True
+            _ROBOTS[host] = (rp, f"robots {code}")
+        else:
+            rp.allow_all = True
+            _ROBOTS[host] = (rp, f"robots {code}")
+        time.sleep(1.0)
+    rp, note = _ROBOTS[host]
+    return rp.can_fetch("*", url), note
 
 
 def main() -> int:
@@ -42,6 +73,12 @@ def main() -> int:
     while queue:
         u = queue.pop(0)
         vinted = "vinted." in u
+        ok, note = allowed(s, u)
+        if not ok:
+            n += 1
+            index.append({"file": None, "url": u, "status": "robots-disallowed", "robots": note})
+            print(f"{n:02d} robots-disallowed ({note})  {u[:110]}", flush=True)
+            continue
         time.sleep(random.uniform(*(VINTED_GAP if vinted else OTHER_GAP)))
         t0 = time.time()
         try:

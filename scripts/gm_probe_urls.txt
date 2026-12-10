@@ -1,0 +1,25 @@
+# Garment-measure probe, round 1: page structure + does the site answer Actions?
+# Vinted: one catalog per country (men's t-shirts) + a keyword search; each pulls 2 item pages
+https://www.vinted.it/
+https://www.vinted.it/catalog?catalog[]=77&order=newest_first
+https://www.vinted.it/catalog?catalog[]=12&search_text=misure&order=relevance
+https://www.vinted.de/
+https://www.vinted.de/catalog?catalog[]=77&order=newest_first
+https://www.vinted.fr/
+https://www.vinted.fr/catalog?catalog[]=183&order=newest_first
+# Zalando: product pages seen in search (size & fit block), and a listing page
+https://en.zalando.de/lindbergh-trousers-dark-sand-melange-lg522e04a-m11.html
+https://www.zalando.ie/adidas-performance-tiro24-jacket-training-jacket-team-navy-blue-2white-ad542f1i7-k12.html
+https://en.zalando.de/mens-clothing-t-shirts/
+# Uniqlo: site, a category page, guessed commerce API, measurement guide
+https://www.uniqlo.com/it/it/
+https://www.uniqlo.com/it/it/men/tops/t-shirts
+https://www.uniqlo.com/it/api/commerce/v5/it/products?q=t-shirt&limit=3
+https://www.uniqlo.com/us/api/commerce/v5/en/products?q=t-shirt&limit=3
+# Exact-item secondhand shops
+https://www.beyondretro.com/products.json?limit=3
+https://www.beyondretro.com/
+https://www.therealreal.com/
+https://www.therealreal.com/shop/women/clothing/tops
+https://zozo.jp/shop/zozoused/
+https://www.sellpy.com/

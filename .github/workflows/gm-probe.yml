@@ -1,0 +1,29 @@
+name: gm-probe
+# Garment-measure dataset: fetch a handful of pages to learn their structure.
+# Manual only. Bodies are sealed with ARCHIVE_KEY (public repo).
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: 'URL list file under scripts/'
+        default: 'gm_probe_urls.txt'
+concurrency: { group: gm-probe, cancel-in-progress: false }
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - run: python scripts/gm_probe.py scripts/${{ inputs.urls }} probe
+      - name: Seal
+        env: { ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}' }
+        run: |
+          tar -cf probe.tar probe
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:ARCHIVE_KEY -in probe.tar -out probe.tar.enc
+          rm -rf probe probe.tar
+      - uses: actions/upload-artifact@v4
+        with: { name: gm-probe, path: probe.tar.enc, retention-days: 5 }

@@ -1,0 +1,35 @@
+name: gm-shop-feeds
+# Garment-measure golden tier G1: vintage shops' public product feeds + photos
+# of measured items. One job per shop (different hosts). Manual only.
+on:
+  workflow_dispatch:
+    inputs:
+      max_photo_products:
+        description: 'Measured products per shop to download photos for'
+        default: '300'
+concurrency: { group: gm-shop-feeds, cancel-in-progress: false }
+permissions: { contents: read }
+jobs:
+  shop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: { shop: [rokit, taros, frankie, wyco] }
+    env:
+      ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - run: >
+          python scripts/gm_shop_feeds.py --shop ${{ matrix.shop }} --out out
+          --max-photo-products ${{ inputs.max_photo_products }}
+      - name: Seal
+        run: |
+          tar -cf shop.tar out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:ARCHIVE_KEY -in shop.tar -out shop-${{ matrix.shop }}.tar.enc
+          rm -rf out shop.tar
+      - uses: actions/upload-artifact@v4
+        with: { name: 'gm-shop-${{ matrix.shop }}', path: 'shop-${{ matrix.shop }}.tar.enc', retention-days: 7 }

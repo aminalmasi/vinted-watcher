@@ -160,7 +160,7 @@ SCALE_WORDS = {
 MAX_PAGES_PER_QUERY = 6
 
 
-def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: list[str]) -> int:
+def mode_plan_scale_v1(out: str, target: int, batch: int, seen_file: str, markets: list[str]) -> int:
     """One scale-up batch: ~90% from measurement-word searches, ~10% newest
     first, never a listing already collected (seen_file: one id per line).
 
@@ -221,6 +221,145 @@ def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: 
                "refused": PACE.refused, "batch": batch}, open(out, "w"))
     print(f"plan-scale batch {batch}: {len(queue)} listings ({len(seen)} already seen), "
           f"{PACE.count} requests, {PACE.refused} refused", flush=True)
+    return 0
+
+
+# --- scale planner v2 (2026-12-12): balance sub-categories, sizes and prices -------------
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SIZE_W = {"XXXS": 3.0, "XXS": 3.0, "XS": 2.0, "S": 1.0, "M": 0.6, "L": 1.0, "XL": 1.6,
+          "XXL": 2.6, "XXXL": 3.0, "2XL": 2.6, "3XL": 3.0, "4XL": 3.0, "5XL": 3.0, "6XL": 3.0}
+SIZE_RE = re.compile(r"\b(XXXS|XXS|XS|XXXL|XXL|XL|[2-6]XL|S|M|L)\b")
+
+
+def card_info(text: str) -> list[dict]:
+    """Listing cards with the size/condition line and price shown on the card."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from vinted_steals import cards
+    out = []
+    for c in cards(text):
+        m = re.search(r"/items/(\d+)-([^/?]+)", c.get("url") or "")
+        if m:
+            out.append({"id": m.group(1), "slug": m.group(2), "promoted": bool(c["promoted"]),
+                        "line2": c.get("line2") or "", "price": c.get("price")})
+    return out
+
+
+def leaves_of(root: int) -> list[int]:
+    cats = json.load(open(os.path.join(REPO, "data", "catalogs.json")))
+    kids = {}
+    for c in cats:
+        kids.setdefault(c["parentId"], []).append(c["id"])
+    out, stack = [], [root]
+    while stack:
+        x = stack.pop()
+        ch = kids.get(x, [])
+        if ch:
+            stack.extend(ch)
+        else:
+            out.append(x)
+    return sorted(out)
+
+
+def card_weight(c: dict) -> float:
+    m = SIZE_RE.search((c.get("line2") or "").upper())
+    w = SIZE_W.get(m.group(1), 1.0) if m else 1.0
+    p = c.get("price")
+    if p is not None:
+        w *= 0.7 if p < 5 else 1.0 if p < 20 else 1.6 if p < 50 else 2.2
+    return w
+
+
+def weighted_take(pool: list[dict], k: int) -> list[dict]:
+    """k cards without replacement, favouring rare sizes and higher prices."""
+    keyed = sorted(pool, key=lambda c: random.random() ** (1.0 / card_weight(c)), reverse=True)
+    return keyed[:k]
+
+
+def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: list[str]) -> int:
+    """Scale batch, v2. Keyword arm per SUB-CATEGORY (leaf), a third of each group's
+    leaves per batch (rotating, so every leaf is visited every 3 batches); random arm
+    per parent group. Within a query, cards are picked favouring rare sizes and
+    higher prices (both are on the card: no extra request). Quota a thin leaf cannot
+    fill is moved to leaves with spare candidates already fetched."""
+    seen = set()
+    if seen_file and os.path.exists(seen_file):
+        seen = {l.strip() for l in open(seen_file) if l.strip()}
+    chosen = {}
+    for g, root in GROUPS.items():
+        lv = leaves_of(root)
+        pick = [x for i, x in enumerate(lv) if i % 3 == batch % 3] or [lv[batch % len(lv)]]
+        chosen[g] = pick
+    kw_cells = [(mk, g, leaf) for mk in markets for g in GROUPS for leaf in chosen[g]]
+    rd_cells = [(mk, g) for mk in markets for g in GROUPS]
+    kw_target = round(0.9 * target)
+    q_kw = max(1, -(-kw_target // len(kw_cells)))
+    q_rand = max(1, round(0.1 * target / len(rd_cells)))
+    queue, stats, taken, spare = [], {}, set(), []
+    sessions = {}
+
+    def sess(mk):
+        if mk not in sessions:
+            sessions[mk] = session(mk)
+        return sessions[mk]
+
+    def add(c, mk, g, leaf, arm, word):
+        taken.add(c["id"])
+        queue.append({"id": c["id"], "slug": c["slug"], "market": mk, "group": g, "catalog": leaf,
+                      "arm": arm, "promoted": c["promoted"], "query": word, "batch": batch,
+                      "card_line2": c["line2"], "card_price": c["price"]})
+
+    for ci, (mk, g, leaf) in enumerate(kw_cells):
+        if PACE.blocked:
+            break
+        word = SCALE_WORDS[mk][(batch + ci) % len(SCALE_WORDS[mk])]
+        params = [("catalog[]", leaf), ("search_text", word), ("order", "relevance")]
+        pool, pages = [], 0
+        for page in range(1, 4):
+            r = PACE.get(sess(mk), MARKETS[mk][0] + "/catalog", params=params + [("page", page)])
+            pages += 1
+            if r is None or r.status_code != 200:
+                break
+            cards = card_info(r.text)
+            pool += [c for c in cards if c["id"] not in seen and c["id"] not in taken
+                     and c["id"] not in {x["id"] for x in pool}]
+            if len(pool) >= 2 * q_kw or len(cards) < 20:
+                break
+        got = weighted_take(pool, q_kw)
+        for c in got:
+            add(c, mk, g, leaf, "keyword", word)
+        spare += [(c, mk, g, leaf, word) for c in pool if c["id"] not in taken]
+        stats[f"{mk}/{g}/{leaf}"] = [len(got), len(pool), pages]
+        print(f"  {mk} {g:<11} {leaf:>5} {word:<9} took {len(got):>3}/{q_kw} (pool {len(pool)}, {pages} p)", flush=True)
+
+    short = kw_target - sum(1 for q in queue if q["arm"] == "keyword")
+    if short > 0 and spare:
+        random.shuffle(spare)
+        extra = sorted(spare, key=lambda t: random.random() ** (1.0 / card_weight(t[0])), reverse=True)
+        n = 0
+        for c, mk, g, leaf, word in extra:
+            if n >= short:
+                break
+            if c["id"] not in taken:
+                add(c, mk, g, leaf, "keyword", word)
+                n += 1
+        print(f"  moved {n} of {short} unfilled slots to leaves with spare candidates", flush=True)
+
+    for mk, g in rd_cells:
+        if PACE.blocked:
+            break
+        r = PACE.get(sess(mk), MARKETS[mk][0] + "/catalog",
+                     params=[("catalog[]", GROUPS[g]), ("order", "newest_first")])
+        if r is None or r.status_code != 200:
+            continue
+        pool = [c for c in card_info(r.text) if not c["promoted"] and c["id"] not in seen and c["id"] not in taken]
+        for c in random.sample(pool, min(q_rand, len(pool))):
+            add(c, mk, g, GROUPS[g], "random", None)
+
+    random.shuffle(queue)
+    json.dump({"queue": queue, "stats": stats, "requests": PACE.count, "refused": PACE.refused,
+               "batch": batch, "leaves": chosen}, open(out, "w"))
+    print(f"plan-scale v2 batch {batch}: {len(queue)} listings over {len(kw_cells)} leaf cells "
+          f"({len(seen)} already seen), {PACE.count} requests, {PACE.refused} refused", flush=True)
     return 0
 
 

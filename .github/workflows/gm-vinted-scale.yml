@@ -1,6 +1,6 @@
 name: gm-vinted-scale
 # Garment-measure dataset, scale-up toward ~100k Vinted listings, one batch per
-# run (~2,500 listings, ~5.5 h). Dispatched batch by batch from the cluster
+# run (~1,600 listings at 8-11 s, ~5 h). Dispatched batch by batch from the cluster
 # driver, which checks for refusals (here AND in the live sold-tracker) before
 # starting the next one.
 #
@@ -18,7 +18,7 @@ on:
         required: true
       target:
         description: 'Listings in this batch'
-        default: '2500'
+        default: '1600'
 concurrency: { group: gm-vinted, cancel-in-progress: false }
 permissions: { contents: write }
 env:
@@ -26,8 +26,12 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
+      # Slower since 2026-12-12: the live tracker saw two short refusal bursts
+      # during batch 2 at 5-7 s.
+      GM_GAP_LO: '8.0'
+      GM_GAP_HI: '11.0'
       ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
       GH_TOKEN: '${{ github.token }}'
     steps:
@@ -52,6 +56,8 @@ jobs:
     timeout-minutes: 350
     env:
       GM_BUDGET_MIN: '320'
+      GM_GAP_LO: '8.0'
+      GM_GAP_HI: '11.0'
       ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
     steps:
       - uses: actions/checkout@v4

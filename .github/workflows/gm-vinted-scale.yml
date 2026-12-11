@@ -1,0 +1,124 @@
+name: gm-vinted-scale
+# Garment-measure dataset, scale-up toward ~100k Vinted listings, one batch per
+# run (~2,500 listings, ~5.5 h). Dispatched batch by batch from the cluster
+# driver, which checks for refusals (here AND in the live sold-tracker) before
+# starting the next one.
+#
+# plan  : measurement-word searches (+10% newest first), skipping every listing
+#         already collected (sealed id list in release 'gm-state').
+# pages : ONE runner, 5-7 s per request (Vinted refuses GitHub's runners
+#         together; the live tracker shares that allowance).
+# photos: image CDN only, 3 runners.
+# state : add this batch's listings to the sealed id list.
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: 'Batch number (rotates the search words)'
+        required: true
+      target:
+        description: 'Listings in this batch'
+        default: '2500'
+concurrency: { group: gm-vinted, cancel-in-progress: false }
+permissions: { contents: write }
+env:
+  SEAL: '-aes-256-cbc -pbkdf2 -iter 200000 -md sha256'
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
+      GH_TOKEN: '${{ github.token }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - name: Load collected ids
+        run: |
+          gh release download gm-state -p seen.txt.enc -D st 2>/dev/null || true
+          if [ -f st/seen.txt.enc ]; then openssl enc -d $SEAL -pass env:ARCHIVE_KEY -in st/seen.txt.enc -out seen.txt; else : > seen.txt; fi
+          wc -l seen.txt
+      - run: >
+          python scripts/gm_vinted_pilot.py --mode plan-scale --out queue.json
+          --target ${{ inputs.target }} --batch ${{ inputs.batch }} --seen seen.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: gm-queue, path: queue.json, retention-days: 5 }
+
+  pages:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GM_BUDGET_MIN: '320'
+      ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - uses: actions/download-artifact@v4
+        with: { name: gm-queue }
+      - run: python scripts/gm_vinted_pilot.py --mode pages --queue queue.json --out pages-0.jsonl
+      - name: Seal
+        run: openssl enc $SEAL -salt -pass env:ARCHIVE_KEY -in pages-0.jsonl -out pages-0.jsonl.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: gm-pages, path: pages-0.jsonl.enc, retention-days: 5 }
+
+  photos:
+    needs: pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: [0, 1, 2] }
+    env:
+      ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install --quiet requests
+      - uses: actions/download-artifact@v4
+        with: { name: gm-pages, path: pages }
+      - name: Open pages
+        run: |
+          openssl enc -d $SEAL -pass env:ARCHIVE_KEY -in pages/pages-0.jsonl.enc -out pages/pages-0.jsonl
+          rm pages/pages-0.jsonl.enc
+      - run: >
+          python scripts/gm_vinted_pilot.py --mode photos --pages pages
+          --shard ${{ matrix.shard }} --shards 3 --out photos
+      - name: Seal
+        run: |
+          tar -cf photos.tar photos
+          openssl enc $SEAL -salt -pass env:ARCHIVE_KEY -in photos.tar -out photos-${{ matrix.shard }}.tar.enc
+          rm -rf photos photos.tar pages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gm-photos-${{ matrix.shard }}
+          path: photos-${{ matrix.shard }}.tar.enc
+          retention-days: 5
+
+  state:
+    needs: pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ARCHIVE_KEY: '${{ secrets.ARCHIVE_KEY }}'
+      GH_TOKEN: '${{ github.token }}'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: gm-pages, path: pages }
+      - name: Add this batch to the collected ids
+        run: |
+          openssl enc -d $SEAL -pass env:ARCHIVE_KEY -in pages/pages-0.jsonl.enc -out pages.jsonl
+          gh release view gm-state >/dev/null 2>&1 || gh release create gm-state --title gm-state --notes "garment-measure: sealed list of collected listing ids"
+          gh release download gm-state -p seen.txt.enc -D st 2>/dev/null || true
+          if [ -f st/seen.txt.enc ]; then openssl enc -d $SEAL -pass env:ARCHIVE_KEY -in st/seen.txt.enc -out seen.txt; else : > seen.txt; fi
+          python3 -c "import json; [print(json.loads(l)['id']) for l in open('pages.jsonl') if l.strip()]" >> seen.txt
+          sort -u seen.txt -o seen.txt
+          wc -l seen.txt
+          openssl enc $SEAL -salt -pass env:ARCHIVE_KEY -in seen.txt -out seen.txt.enc
+          gh release upload gm-state seen.txt.enc --clobber

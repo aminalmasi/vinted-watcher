@@ -152,6 +152,78 @@ def mode_plan(out: str, per_cell: int, markets: list[str]) -> int:
     return 0
 
 
+SCALE_WORDS = {
+    "it": ["misure", "ascella", "lunghezza", "cm"],
+    "de": ["maße", "achsel", "länge", "cm"],
+    "fr": ["mesures", "aisselle", "longueur", "cm"],
+}
+MAX_PAGES_PER_QUERY = 6
+
+
+def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: list[str]) -> int:
+    """One scale-up batch: ~90% from measurement-word searches, ~10% newest
+    first, never a listing already collected (seen_file: one id per line).
+
+    Words rotate between batches so each word's result pool (Vinted stops at
+    ~960 results per query) is used up gradually; within a query, pages are
+    read until the cell's quota is filled with unseen listings or
+    MAX_PAGES_PER_QUERY is reached.
+    """
+    seen = set()
+    if seen_file and os.path.exists(seen_file):
+        seen = {l.strip() for l in open(seen_file) if l.strip()}
+    cells = [(mk, g) for mk in markets for g in GROUPS]
+    q_kw = max(1, round(0.9 * target / len(cells)))
+    q_rand = max(1, round(0.1 * target / len(cells)))
+    queue, stats, taken = [], {}, set()
+    for ci, (mk, g) in enumerate(cells):
+        if ci == 0 or cells[ci - 1][0] != mk:
+            s = session(mk)
+        base = MARKETS[mk][0]
+        words = SCALE_WORDS[mk]
+        for arm, quota in (("keyword", q_kw), ("random", q_rand)):
+            params = [("catalog[]", GROUPS[g])]
+            word = None
+            if arm == "keyword":
+                word = words[(batch + ci) % len(words)]
+                params += [("search_text", word), ("order", "relevance")]
+            else:
+                params += [("order", "newest_first")]
+            got, pages = [], 0
+            for page in range(1, MAX_PAGES_PER_QUERY + 1):
+                r = PACE.get(s, base + "/catalog", params=params + [("page", page)])
+                pages += 1
+                if r is None or r.status_code != 200:
+                    break
+                cards = card_ids(r.text)
+                if arm == "random":
+                    cards = [c for c in cards if not c[2]]
+                fresh = [c for c in cards if c[0] not in seen and c[0] not in taken]
+                for c in fresh:
+                    if len(got) < quota:
+                        got.append(c)
+                        taken.add(c[0])
+                if len(got) >= quota or len(cards) < 20 or PACE.blocked:
+                    break
+            for iid, slug, promo in got:
+                queue.append({"id": iid, "slug": slug, "market": mk, "group": g,
+                              "catalog": GROUPS[g], "arm": arm, "promoted": promo,
+                              "query": word, "batch": batch})
+            stats[f"{mk}/{g}/{arm}"] = [len(got), pages]
+            print(f"  {mk} {g:<11} {arm:<8} {word or '-':<9} took {len(got):>3}/{quota} in {pages} pages", flush=True)
+            if PACE.blocked:
+                break
+        if PACE.blocked:
+            print("  stopped: blocked", flush=True)
+            break
+    random.shuffle(queue)
+    json.dump({"queue": queue, "stats": stats, "requests": PACE.count,
+               "refused": PACE.refused, "batch": batch}, open(out, "w"))
+    print(f"plan-scale batch {batch}: {len(queue)} listings ({len(seen)} already seen), "
+          f"{PACE.count} requests, {PACE.refused} refused", flush=True)
+    return 0
+
+
 def _json_after(t: str, key: str):
     m = re.search(r'"' + key + r'":', t)
     if not m:
@@ -283,7 +355,10 @@ def mode_photos(pages_dir: str, shard: int, shards: int, out: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["plan", "pages", "photos"])
+    ap.add_argument("--mode", required=True, choices=["plan", "plan-scale", "pages", "photos"])
+    ap.add_argument("--target", type=int, default=2500)
+    ap.add_argument("--batch", type=int, default=1)
+    ap.add_argument("--seen")
     ap.add_argument("--out", required=True)
     ap.add_argument("--queue")
     ap.add_argument("--pages")
@@ -294,6 +369,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.mode == "plan":
         return mode_plan(a.out, a.per_cell, a.markets.split(","))
+    if a.mode == "plan-scale":
+        return mode_plan_scale(a.out, a.target, a.batch, a.seen, a.markets.split(","))
     if a.mode == "pages":
         return mode_pages(a.queue, a.shard, a.shards, a.out)
     return mode_photos(a.pages, a.shard, a.shards, a.out)

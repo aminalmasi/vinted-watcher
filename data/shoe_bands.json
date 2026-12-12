@@ -150,6 +150,7 @@
   ],
   "1231": [
    0,
+   250,
    null
   ],
   "2985": [
@@ -243,10 +244,10 @@
   "Dior|2990|0": 2,
   "Prada|2985|0": 3,
   "Saint Laurent|2985|0": 3,
-  "Valentino|2985|0": 2,
+  "Valentino|2985|0": 1,
   "Golden Goose|2985|0": 1,
   "Bottega Veneta|2990|0": 1,
-  "Gucci|16|280": 6,
+  "Gucci|16|280": 5,
   "Chanel|16|0": 4,
   "Hermes|16|0": 5,
   "Christian Louboutin|16|0": 4,
@@ -266,7 +267,7 @@
   "Chanel|1231|0": 1,
   "Hermes|1231|0": 2,
   "Christian Louboutin|1231|0": 1,
-  "Gucci|1231|180": 4,
+  "Gucci|1231|180": 3,
   "Christian Louboutin|16|290": 3,
   "Prada|16|250": 4,
   "Saint Laurent|16|200": 6,
@@ -282,7 +283,7 @@
   "Gucci|16|200": 5,
   "Golden Goose|16|100": 3,
   "Gucci|16|89": 6,
-  "Chanel|16|390": 4,
+  "Chanel|16|390": 5,
   "Christian Louboutin|16|390": 5,
   "Prada|1231|70": 3,
   "Dior|16|250": 3,
@@ -305,6 +306,7 @@
   "Prada|2990|590": 1,
   "Prada|16|65": 3,
   "Hermes|1231|490": 2,
-  "Dior|2985|800": 1
+  "Dior|2985|800": 1,
+  "Saint Laurent|1231|250": 2
  }
 }

@@ -229,6 +229,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIZE_W = {"XXXS": 3.0, "XXS": 3.0, "XS": 2.0, "S": 1.0, "M": 0.6, "L": 1.0, "XL": 1.6,
           "XXL": 2.6, "XXXL": 3.0, "2XL": 2.6, "3XL": 3.0, "4XL": 3.0, "5XL": 3.0, "6XL": 3.0}
 SIZE_RE = re.compile(r"\b(XXXS|XXS|XS|XXXL|XXL|XL|[2-6]XL|S|M|L)\b")
+# Share of a batch per group (2026-12-12). Trousers/jeans listings give the
+# waist + length pair half as often as tops give chest + length, so they get twice
+# the share: about half of each batch.
+GROUP_WEIGHT = {g: (2.0 if ("jeans" in g or "trousers" in g) else 1.0) for g in GROUPS}
 
 
 def card_info(text: str) -> list[dict]:
@@ -280,7 +284,10 @@ def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: 
     leaves per batch (rotating, so every leaf is visited every 3 batches); random arm
     per parent group. Within a query, cards are picked favouring rare sizes and
     higher prices (both are on the card: no extra request). Quota a thin leaf cannot
-    fill is moved to leaves with spare candidates already fetched."""
+    fill is moved to leaves with spare candidates already fetched.
+    v2.1 (2026-12-12): the keyword quota is split per GROUP by GROUP_WEIGHT, then over
+    the group's leaves (v2 split it per leaf, so groups with many leaves, like outerwear,
+    took most of a batch and trousers fell from 33% to 22%)."""
     seen = set()
     if seen_file and os.path.exists(seen_file):
         seen = {l.strip() for l in open(seen_file) if l.strip()}
@@ -292,7 +299,9 @@ def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: 
     kw_cells = [(mk, g, leaf) for mk in markets for g in GROUPS for leaf in chosen[g]]
     rd_cells = [(mk, g) for mk in markets for g in GROUPS]
     kw_target = round(0.9 * target)
-    q_kw = max(1, -(-kw_target // len(kw_cells)))
+    wsum = sum(GROUP_WEIGHT[g] for g in GROUPS) * len(markets)
+    q_cell = {(mk, g, leaf): max(1, -(-round(kw_target * GROUP_WEIGHT[g] / wsum) // len(chosen[g])))
+              for mk, g, leaf in kw_cells}
     q_rand = max(1, round(0.1 * target / len(rd_cells)))
     queue, stats, taken, spare = [], {}, set(), []
     sessions = {}
@@ -311,6 +320,7 @@ def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: 
     for ci, (mk, g, leaf) in enumerate(kw_cells):
         if PACE.blocked:
             break
+        q_kw = q_cell[(mk, g, leaf)]
         word = SCALE_WORDS[mk][(batch + ci) % len(SCALE_WORDS[mk])]
         params = [("catalog[]", leaf), ("search_text", word), ("order", "relevance")]
         pool, pages = [], 0
@@ -334,7 +344,8 @@ def mode_plan_scale(out: str, target: int, batch: int, seen_file: str, markets: 
     short = kw_target - sum(1 for q in queue if q["arm"] == "keyword")
     if short > 0 and spare:
         random.shuffle(spare)
-        extra = sorted(spare, key=lambda t: random.random() ** (1.0 / card_weight(t[0])), reverse=True)
+        extra = sorted(spare, key=lambda t: random.random() ** (1.0 / (card_weight(t[0]) * GROUP_WEIGHT[t[2]])),
+                       reverse=True)
         n = 0
         for c, mk, g, leaf, word in extra:
             if n >= short:

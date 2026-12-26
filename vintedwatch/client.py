@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import random
 import socket
 import time
 from urllib.parse import urlsplit
@@ -78,13 +79,15 @@ def _gateway_urls(proxy_url: str) -> list[str]:
 
 class VintedClient:
     def __init__(self, token_cache: dict | None = None):
+        self.oracle_keys = [os.environ[k] for k in ("PROXYRACK_KEY_1", "PROXYRACK_KEY_2", "PROXYRACK_KEY_3") if os.environ.get(k)]
         proxy = os.environ.get("PROXY_URL")
-        if not proxy:
+        if not proxy and not self.oracle_keys:
             raise RuntimeError("PROXY_URL is required — Vinted blocks datacenter IPs")
-        self._gateways = _gateway_urls(proxy)
+        self._gateways = [] if self.oracle_keys else _gateway_urls(proxy)
         self._gw = 0
         self.session = requests.Session()
-        self._apply_gateway()
+        if not self.oracle_keys:
+            self._apply_gateway()
         self.session.headers.update(
             {
                 "User-Agent": UA,
@@ -152,7 +155,7 @@ class VintedClient:
 
     @property
     def has_token(self) -> bool:
-        return bool(self._cookie("access_token_web"))
+        return bool(self.oracle_keys or self._cookie("access_token_web"))
 
     def bootstrap(self, base: str = BASE, persist: bool = True):
         """Fetch a homepage to mint a fresh anon token (~250 KB gzipped).
@@ -169,6 +172,8 @@ class VintedClient:
         # pile up as duplicates across domains — but keep the old token aside,
         # because a failed bootstrap must not leave us with no credentials at
         # all. The one we already hold usually still works.
+        if self.oracle_keys:
+            return
         previous = self._snapshot_cookies()
         self.session.cookies.clear()
         r = self._get(base + "/", tries=2, retry_statuses=(403, 429))
@@ -195,6 +200,18 @@ class VintedClient:
     # ---- transport -------------------------------------------------------
 
     def _get(self, url, tries=5, retry_statuses=(), **kw):
+        if self.oracle_keys:
+            target = requests.Request("GET", url, params=kw.get("params")).prepare().url
+            try:
+                r = requests.get("https://scrape.proxyrack.net/api/v1/", params={"api_key": random.choice(self.oracle_keys), "url": target, "device_type": "desktop", "premium": "true"}, timeout=(15, 75), allow_redirects=False)
+            except requests.RequestException as exc:
+                log.warning("Proxyrack request failed: %s", type(exc).__name__)
+                return None
+            self.bytes_uncompressed += len(r.content)
+            if r.status_code != 200:
+                log.warning("Proxyrack returned HTTP %d", r.status_code)
+                return None
+            return r
         kw.setdefault("timeout", (15, 75))  # (connect, read) — residential exits are slow
         for attempt in range(tries):
             try:
@@ -268,6 +285,9 @@ class VintedClient:
         except ValueError:
             log.error("catalog page %d: body was not JSON", page)
             return None
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            log.error("catalog page %d: unexpected JSON schema", page)
+            return None
         self.last_pagination = body.get("pagination") or {}
         return body.get("items", [])
 
@@ -302,7 +322,9 @@ class VintedClient:
                 body = r.json()
             except ValueError:
                 return None
-            if any(i.get("id") == item_id for i in body.get("items", [])):
+            if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+                return None
+            if any(i.get("id") == item_id for i in body["items"]):
                 return True
             pages = pages or (body.get("pagination") or {}).get("total_pages") or 1
             if page >= pages:
@@ -338,7 +360,10 @@ class VintedClient:
             log.info("seller %s: HTTP %d", seller_id, r.status_code)
             return None
         try:
-            u = r.json().get("user") or {}
+            body = r.json()
+            if not isinstance(body, dict):
+                return None
+            u = body.get("user") or {}
         except ValueError:
             return None
         if "given_item_count" not in u:

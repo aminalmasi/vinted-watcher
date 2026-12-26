@@ -89,10 +89,15 @@ def fetch_feed(client: VintedClient, search_text: str) -> tuple[dict[int, dict],
             total_pages = (client.last_pagination or {}).get("total_pages")
         if not raw:
             break
+        previous_count = len(items)
         for r in raw:
             parsed = parse_item(r)
             if parsed["id"]:
                 items[parsed["id"]] = parsed
+        if client.oracle_keys and len(items) - previous_count != len(raw):
+            complete = False
+            log.warning("HTML pagination overlap; sweep incomplete")
+            break
         if len(raw) < SEARCH_BASE["per_page"] or (total_pages and page >= total_pages):
             break
         page += 1
@@ -190,13 +195,32 @@ def main() -> int:
         log.error("empty sweep for [%s] — aborting without touching state", search_text)
         return 1
 
+    if client.oracle_keys:
+        from vintedwatch.html_adapter import parse_detail
+        candidates = [item for key, item in live.items() if not tracked.get(str(key), {}).get("title")]
+        for item in candidates[:6]:
+            response = client._get(item["url"])
+            if response is None:
+                continue
+            try:
+                detail = parse_detail(response.text, item["id"])
+            except ValueError:
+                continue
+            for field in ("title", "description", "color", "photo_urls", "upload_date_raw", "estimated_upload_ts", "upload_time_precision"):
+                if detail.get(field) is not None:
+                    item[field] = detail[field]
+            for field in ("brand", "size", "condition"):
+                if detail.get(field) != item.get(field):
+                    log.info("detail/catalog mismatch for %s: %s (%r vs %r)", item["id"], field, item.get(field), detail.get(field))
+        log.info("HTML enrichment attempted for %d listings", min(6, len(candidates)))
+
     # --- absorb the feed ------------------------------------------------
     seeded = skipped = 0
     for item_id, item in live.items():
         key = str(item_id)
         if key in tracked:
             # Seen in ANY sweep means present — a listing can match two brands.
-            tracked[key].update(item)
+            tracked[key].update({k: v for k, v in item.items() if v is not None} if client.oracle_keys else item)
             tracked[key]["last_seen"] = now
             tracked[key]["missing_runs"] = 0
             continue
@@ -232,7 +256,7 @@ def main() -> int:
 
     # --- keep seller baselines fresh -------------------------------------
     sellers = st.setdefault("sellers", {})
-    if CLASSIFY_VIA_COUNTERS and complete:
+    if CLASSIFY_VIA_COUNTERS and complete and not client.oracle_keys:
         owned = {str(r["seller_id"]) for r in tracked.values() if r.get("seller_id")}
         # Never-seen sellers first, then the stalest. A baseline is only useful
         # if it predates the disappearance, so coverage matters more than age.
@@ -272,6 +296,9 @@ def main() -> int:
             rec for key, rec in tracked.items()
             if rec.get("search") == search_text and int(key) not in live
             and rec.get("missing_runs", 0) >= GONE_AFTER_SWEEPS]
+        if client.oracle_keys:
+            log.info("HTML mode: %d absent listings awaiting verified sale source", len(gone))
+            gone = []
         if gone:
             log.info("%d listings absent from %d consecutive complete sweeps",
                      len(gone), GONE_AFTER_SWEEPS)
@@ -482,8 +509,9 @@ def main() -> int:
     last_ok = st.get("last_complete_sweep", now)
     if now - last_ok > STALE_ALERT_H * 3600 and not st.get("stale_alerted"):
         hrs = (now - last_ok) / 3600
-        notify.send(
-            f"⚠️ <b>Watcher cieco</b>\nNessuna scansione completa da ~{hrs:.0f} h "
+        if not args.dry_run:
+            notify.send(
+                f"⚠️ <b>Watcher cieco</b>\nNessuna scansione completa da ~{hrs:.0f} h "
             f"(proxy o Vinted irraggiungibili).\n"
             f"{len(tracked)} annunci ancora in memoria: nulla è perso, "
             f"ma non posso rilevare vendite finché non torna."

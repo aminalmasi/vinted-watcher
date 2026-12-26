@@ -1,0 +1,26 @@
+name: Oracle benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-benchmark
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet -r requirements.txt beautifulsoup4
+      - name: Run read-only benchmark
+        env:
+          PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
+          PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
+          PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
+        run: |
+          python -m compileall -q run.py vintedwatch
+          python -m vintedwatch.benchmark

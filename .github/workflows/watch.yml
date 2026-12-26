@@ -41,7 +41,9 @@ jobs:
 
       - name: Poll Vinted and report sold listings
         env:
-          PROXY_URL: ${{ secrets.PROXY_URL }}
+          PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
+          PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
+          PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python run.py ${{ (github.ref != 'refs/heads/main' || inputs.dry_run) && '--dry-run' || '' }} ${{ inputs.force && '--force' || '' }}

@@ -45,7 +45,7 @@ def worker(index, key, tasks):
             break
     return results
 
-def main():
+def sweep(previous=None):
     keys = [os.environ["PROXYRACK_KEY_"+str(i)] for i in range(1,4)]
     if len(set(keys)) != 3:
         raise SystemExit("Three distinct credentials required")
@@ -57,6 +57,7 @@ def main():
     print("sweep_seconds",round(time.monotonic()-start,2),"attempted",len(results),
           "planned",len(tasks),"statuses",dict(Counter(r[2] for r in results)))
     samples = []
+    current = {}
     for search in SEARCHES:
         pages = [r for r in results if r[0]==search and r[4] is not None]
         rows = [item for r in pages for item in r[4]]
@@ -64,6 +65,10 @@ def main():
         print("coverage",search,"pages",len(pages),"unique",len(unique),
               "duplicates",len(rows)-len(unique),"complete_planned_window",
               len(pages)==PAGES and len(rows)==len(unique))
+        current[search] = set(unique)
+        if previous is not None:
+            old = previous.get(search, set())
+            print("window_change",search,"new",len(set(unique)-old),"absent",len(old-set(unique)),"retained",len(old & set(unique)))
         if unique:
             samples.append(next(iter(unique.values())))
     assert age("3 settimane fa",datetime.now(timezone.utc))[1]=="week"
@@ -81,7 +86,7 @@ def main():
             continue
         ts = d["estimated_upload_ts"]
         print("detail", "age_raw",d["upload_date_raw"],"within_D_estimate",
-              None if ts is None else 0 <= observed.timestamp()-ts <= D*86400,
+              age_band(ts, d["upload_time_precision"], observed),
               "photo_urls",len(d["photo_urls"]))
         photos.extend(d["photo_urls"])
     sizes = []
@@ -110,7 +115,38 @@ def main():
         print("image_sample_count",len(sizes),"mean_bytes",round(mean),
               "projected_monthly_image_GB",round(mean*105000/1e9,2))
     print("D_days",D,"sale_verification_not_tested","no_state_writes")
-    return 0 if len(results)==len(tasks) and all(r[4] is not None for r in results) else 1
+    return current, len(results)==len(tasks) and all(r[4] is not None for r in results), any(r[2] in (401,403,429) for r in results)
+
+def age_band(ts, precision, observed):
+    if ts is None:
+        return "unknown"
+    width = {"minute":60,"hour":3600,"day":86400,"week":604800,
+             "month":2592000,"year":31536000}.get(precision)
+    if width is None:
+        return "unknown"
+    elapsed = observed.timestamp()-ts
+    if elapsed > D*86400 + 60:
+        return "older"
+    if elapsed + width < D*86400:
+        return "within"
+    return "boundary_unknown"
+
+def main():
+    previous = None
+    failures = 0
+    start = time.monotonic()
+    for i in range(12):
+        delay = start + i*300 - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        print("sweep_number",i+1,"start_offset",round(time.monotonic()-start,2),flush=True)
+        previous, ok, blocked = sweep(previous)
+        failures += not ok
+        if blocked:
+            print("benchmark_stopped_access_or_rate_limit",flush=True)
+            return 1
+    print("sustained_summary","sweeps",12,"failed_sweeps",failures,flush=True)
+    return int(bool(failures))
 
 if __name__=="__main__":
     raise SystemExit(main())

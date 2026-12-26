@@ -44,68 +44,71 @@ jobs:
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
         run: |
           python - <<'PY'
-          import os, time, requests
+          import os, re, time, requests
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit, urljoin
+          from collections import Counter
           key = os.environ.get("PROXYRACK_KEY_1")
           if not key:
               raise SystemExit("Missing credential")
-          targets = [
-              ("homepage", "https://www.vinted.it/"),
-              ("catalog", "https://www.vinted.it/catalog?search_text=christian+louboutin+shoes"),
-          ]
-          for name, url in targets:
+          base = "https://www.vinted.it"
+          class Inspect(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.links = {}
+                  self.images = set()
+                  self.meta = {}
+                  self.tests = Counter()
+                  self.labels = Counter()
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "a":
+                      href = urljoin(base, a.get("href") or "")
+                      u = urlsplit(href)
+                      m = re.match(r"/items/(\d+)(?:-|/|$)", u.path)
+                      if u.hostname == "www.vinted.it" and m:
+                          self.links[m.group(1)] = base + u.path
+                  if tag == "img":
+                      src = a.get("src") or a.get("data-src")
+                      if src:
+                          self.images.add(src)
+                  if tag == "meta":
+                      name = a.get("property") or a.get("name")
+                      if name and a.get("content"):
+                          self.meta[name] = a["content"]
+                  if a.get("data-testid"):
+                      self.tests[a["data-testid"]] += 1
+                  if a.get("itemprop"):
+                      self.labels[a["itemprop"]] += 1
+          def fetch(label, url):
               start = time.monotonic()
               try:
-                  r = requests.get("https://scrape.proxyrack.net/api/v1/", params={"api_key": key, "url": url, "device_type": "desktop", "premium": "true"}, timeout=(15, 180), allow_redirects=False)
+                  r = requests.get("https://scrape.proxyrack.net/api/v1/", params={"api_key":key,"url":url,"device_type":"desktop","premium":"true"},timeout=(15,180),allow_redirects=False)
               except requests.RequestException as exc:
-                  print(name, type(exc).__name__, round(time.monotonic()-start, 1), flush=True)
-                  continue
-              print(name, "status", r.status_code, "seconds", round(time.monotonic()-start, 1), "type", r.headers.get("content-type", ""), "bytes", len(r.content), flush=True)
-              if name == "catalog" and r.status_code != 200:
-                  try:
-                      body = r.json()
-                      if isinstance(body, dict):
-                          for field in ("code", "error", "message", "status"):
-                              value = body.get(field)
-                              if isinstance(value, (str, int)):
-                                  import re
-                                  safe = str(value).replace(key, "[REDACTED]")
-                                  safe = re.sub(r"https?://\S+", "[URL]", safe)
-                                  print("Error", field, safe[:300].replace("\n", " "), flush=True)
-                  except ValueError:
-                      print("Error body is not JSON")
-              if r.status_code in (401, 403, 429):
-                  print("Stopping on authentication, access or rate-limit response")
-                  break
-              if name == "catalog":
-                  if r.status_code != 200:
-                      raise SystemExit("Catalog unavailable")
-                  from html.parser import HTMLParser
-                  from urllib.parse import urlsplit
-                  import re
-                  class Inspect(HTMLParser):
-                      def __init__(self):
-                          super().__init__()
-                          self.ids = set()
-                          self.images = 0
-                          self.structured = 0
-                      def handle_starttag(self, tag, attrs):
-                          a = dict(attrs)
-                          if tag == "a":
-                              path = urlsplit(a.get("href") or "").path
-                              m = re.match(r"/items/(\d+)(?:-|/|$)", path)
-                              if m:
-                                  self.ids.add(m.group(1))
-                          if tag == "img" and a.get("src"):
-                              self.images += 1
-                          if tag == "script" and a.get("type") in ("application/ld+json", "application/json"):
-                              self.structured += 1
-                  p = Inspect()
-                  p.feed(r.text)
-                  print("Distinct listing links:", len(p.ids))
-                  print("Image elements:", p.images)
-                  print("Structured JSON scripts:", p.structured)
-                  if not p.ids:
-                      raise SystemExit("No listing links verified; do not treat as empty inventory")
+                  raise SystemExit(label + ": " + type(exc).__name__)
+              print(label, "status", r.status_code, "seconds", round(time.monotonic()-start,1), "bytes", len(r.content), flush=True)
+              if r.status_code != 200:
+                  raise SystemExit("Public page unavailable; no inventory inference")
+              p = Inspect()
+              p.feed(r.text)
+              print("Listing links:", len(p.links), "Image URLs:", len(p.images))
+              print("Metadata keys:", sorted(p.meta))
+              print("Itemprop counts:", p.labels.most_common(30))
+              # Report selector patterns only, not user content or identifiers.
+              print("Selector patterns:", Counter({}).most_common() if not p.tests else Counter([re.sub(r"\d+", "#", k) for k in p.tests for _ in range(p.tests[k])]).most_common(40))
+              return p
+          query = base + "/catalog?search_text=christian+louboutin+shoes"
+          first = fetch("catalog page 1", query + "&page=1")
+          if not first.links:
+              raise SystemExit("No listing links verified")
+          second = fetch("catalog page 2", query + "&page=2")
+          print("Page overlap:", len(first.links.keys() & second.links.keys()))
+          print("New IDs on page 2:", len(second.links.keys() - first.links.keys()))
+          if not second.links or not (second.links.keys() - first.links.keys()):
+              raise SystemExit("Pagination not verified")
+          item = fetch("item detail", next(iter(first.links.values())))
+          print("Item metadata presence:", {k: bool(item.meta.get(k)) for k in ("og:title","og:description","og:image","product:price:amount","product:price:currency")})
+          print("Diagnostic only: no state or notifications")
           PY
 
       - name: Poll Vinted and report sold listings

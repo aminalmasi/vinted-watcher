@@ -119,6 +119,12 @@ def digest(st: dict, now: float) -> tuple[str, dict]:
     health = f"🩺 {cycles} scansioni · {stats['tracked']:,} scarpe seguite".replace(",", ".")
     if cycles < 0.8 * hours * 2:            # one cycle every 30 minutes expected
         health = "⚠️ " + health + f" (attese ~{hours * 2})"
+    evs = [ev for ev in st.get("events", [])
+           if (ev.get("at") or 0) > since and ev.get("requests")]
+    if evs:
+        sent, ref = sum(e["requests"] for e in evs), sum(e["refused"] for e in evs)
+        health += (f"\n🚦 {sent:,} richieste · {ref:,} rifiutate ({100 * ref / sent:.0f}%)"
+                   f" · livello {100 * evs[-1]['level']:.0f}%").replace(",", ".")
     parts += ["", health]
     return "\n".join(parts), stats
 

@@ -63,8 +63,44 @@ BUDGET_MIN = float(os.environ.get("VT_BUDGET_MIN", "150"))
 AGE_BINS = [(0, 2, "<2h"), (2, 6, "2-6h"), (6, 12, "6-12h"),
             (12, 24, "12-24h"), (24, 1e9, ">24h")]
 # Consecutive 403/429 before abandoning the cycle. A run that went 448
-# refusals deep learned nothing after the first few.
-BLOCK_GIVEUP = int(os.environ.get("VT_BLOCK_GIVEUP", "8"))
+# refusals deep learned nothing after the first few. 8 -> 2 on 2026-12-26: with
+# 35% of requests refused, most jobs were spending all 8 on refusals.
+BLOCK_GIVEUP = int(os.environ.get("VT_BLOCK_GIVEUP", "2"))
+
+# ------------------------------------------------------------------ throttle
+#
+# Since 2026-12-18 Vinted refuses part of almost every cycle. The answer is to
+# ask for less until it stops, not to look for another way in. `level` is the
+# share of a normal cycle's work, kept in state and moved by apply:
+#
+#   more than 2% of a cycle's requests refused  -> halve it (never below 1/8)
+#   4 cycles in a row under that                -> raise it by half (max 1)
+#
+# At a lower level discovery sweeps that share of the price bands, taking the
+# next ones each cycle, and the check queue is capped in proportion. Bands not
+# swept are not "absent" (see covered()), so asking less finds fewer sales but
+# never invents one.
+THROTTLE_START = 0.25
+THROTTLE_MIN = 0.125
+THROTTLE_REFUSED = 0.02
+THROTTLE_CLEAN = 4
+QUEUE_FULL = 500                # a normal cycle's check queue, for scaling
+
+
+def throttle_level(st: dict) -> float:
+    return (st.get("throttle") or {}).get("level", THROTTLE_START)
+
+
+def next_throttle(th: dict | None, sent: int, refused: int) -> dict:
+    th = {"level": THROTTLE_START, "clean": 0, **(th or {})}
+    if not sent:
+        return th
+    if refused / sent > THROTTLE_REFUSED:
+        return {"level": max(THROTTLE_MIN, th["level"] / 2), "clean": 0}
+    clean = th["clean"] + 1
+    if clean >= THROTTLE_CLEAN:
+        return {"level": min(1.0, th["level"] * 1.5), "clean": 0}
+    return {"level": th["level"], "clean": clean}
 # Requests one job may make before stopping voluntarily.
 #
 # The wall is not sharp. Cycle 13 ran ~1,170 requests clean; cycle 14 was
@@ -792,10 +828,15 @@ def discover_category(shard: int, shards: int, out: str, cyc: int) -> int:
     ids_of = json.load(open(SHOE_BRANDS))
     bands = json.load(open(SHOE_BANDS))
     units = deal(shoe_units(bands, list(ids_of)), bands.get("_pages", {}), shards)[shard]
+    level = throttle_level(st)
     if units:
-        off = cyc % len(units)
-        units = units[off:] + units[:off]
+        # Step by the number taken, so a reduced share walks through every
+        # band in turn instead of overlapping last cycle's.
+        take = max(1, math.ceil(len(units) * level))
+        off = (cyc * take if take < len(units) else cyc) % len(units)
+        units = (units[off:] + units[:off])[:take]
     print(f"discover shard {shard}/{shards}: {len(units)} bands (category), "
+          f"level {level:.2f}, "
           f"age floor id {floor_id}", flush=True)
     s, found, swept, over, pages = session(), {}, {}, {}, {}
     deadline, done, t0 = time.time() + DISCOVER_MIN * 60, 0, time.time()
@@ -821,7 +862,8 @@ def discover_category(shard: int, shards: int, out: str, cyc: int) -> int:
                   f"{len(units) - done} bands left", flush=True)
             break
     json.dump({"found": found, "swept": swept, "overfull": over, "pages": pages,
-               "floor_id": floor_id}, open(out, "w"), separators=(",", ":"))
+               "floor_id": floor_id, "requests": PACE.count,
+               "throttled": PACE.throttled}, open(out, "w"), separators=(",", ":"))
     print(f"shard {shard}: {len(found):,} listings, {done}/{len(units)} bands, "
           f"{sum(len(v) for v in over.values())} overfull, {PACE.count} requests, "
           f"{(time.time() - t0) / 60:.0f} min -> {out}", flush=True)
@@ -833,6 +875,7 @@ def mode_plan(indir: str, out: str) -> int:
     st, now = load_state(), int(time.time())
     st["cycle"] += 1
     seen_now, swept, overfull, pages = {}, {}, {}, {}
+    sent = refused = 0
     for fn in sorted(os.listdir(indir)):
         if fn.endswith(".json"):
             d = json.load(open(os.path.join(indir, fn)))
@@ -845,6 +888,8 @@ def mode_plan(indir: str, out: str) -> int:
             for b, v in d.get("overfull", {}).items():
                 overfull.setdefault(b, []).extend(v)
             pages.update(d.get("pages", {}))
+            sent += d.get("requests", 0)
+            refused += d.get("throttled", 0)
     print(f"total distinct discovered: {len(seen_now):,}", flush=True)
     cat = any(v and len(v[0]) == 4 for v in swept.values())
     floor_id, aged, split = 0, 0, 0
@@ -940,6 +985,19 @@ def mode_plan(indir: str, out: str) -> int:
     pq = set(promo_q)
     rot = [i for i in rot if i not in pq]
     picked = absent_q[:ABSENT_MAX] + promo_q + rot[:ROTATE_MAX]
+    level = throttle_level(st)
+    if refused and not seen_now:
+        # Every search was refused. Following up with item pages would only
+        # keep asking a site that has just said no.
+        print(f"  discovery fully refused - no checks this cycle ({len(picked)} skipped)",
+              flush=True)
+        picked = []
+    elif level < 1:
+        cap = max(40, int(QUEUE_FULL * level))
+        if len(picked) > cap:
+            print(f"  level {level:.2f}: checking {cap} of {len(picked)}, absent first",
+                  flush=True)
+            picked = picked[:cap]
     if len(absent_set) > ABSENT_MAX:
         print(f"  WARNING {len(absent_set) - ABSENT_MAX} absent listings over "
               f"the safety cap - raise VT_ABSENT_MAX", flush=True)
@@ -985,6 +1043,7 @@ def mode_plan(indir: str, out: str) -> int:
 
     st["age_limit_days"] = AGE_LIMIT_DAYS
     st["pending"] = {"at": now, "seen": len(seen_now),
+                     "requests": sent, "refused": refused,
                      "absent": len(absent_set), "due": len(picked),
                      "promo_seen": promo_seen, "promo_checks": len(promo_q)}
     if cat:
@@ -1006,6 +1065,10 @@ def mode_plan(indir: str, out: str) -> int:
 
 def _run_checks(items: list, label: str, out: str) -> int:
     """Check a list of queue entries. Writes verdicts only - never state."""
+    if not items:
+        json.dump({}, open(out, "w"))
+        print(f"{label}: nothing to check", flush=True)
+        return 0
     s = session()
     ip = public_ip(s)
     started, deadline = time.time(), time.time() + BUDGET_MIN * 60
@@ -1073,6 +1136,15 @@ def mode_rescue(queue_file: str, indir: str, out: str) -> int:
     up cheaply and nothing is worse than before.
     """
     q = json.load(open(queue_file))
+    # Not after a refusal. A fresh runner means a fresh address, and using one
+    # to carry on where Vinted just refused is what the throttle replaces. The
+    # entries left behind lead the queue in a later cycle.
+    hit = sum(json.load(open(os.path.join(indir, fn))).get("_meta", {}).get("throttled", 0)
+              for fn in os.listdir(indir) if fn.endswith(".json"))
+    if hit:
+        json.dump({}, open(out, "w"))
+        print(f"rescue: skipped, {hit} refusals in the check shards", flush=True)
+        return 0
     done = checked_ids(indir)
     missing = [x for x in q if x["id"] not in done]
     print(f"rescue: {len(done)} of {len(q)} already checked, "
@@ -1092,11 +1164,14 @@ def mode_apply(indir: str) -> int:
     pts, floor_id = clock_points(st), age_floor(st, now)
     verdicts, split = {}, {"absent": {}, "rotation": {}}
     age_buckets: dict[str, dict] = {}
+    sent = refused = 0
     for fn in sorted(os.listdir(indir)):
         if not fn.endswith(".json"):
             continue
         for iid, r in json.load(open(os.path.join(indir, fn))).items():
             if iid == "_meta":
+                sent += r.get("requests") or 0
+                refused += r.get("throttled") or 0
                 print(f"  shard ip={r.get('ip')} requests={r.get('requests')} "
                       f"throttled={r.get('throttled')}", flush=True)
                 continue
@@ -1182,9 +1257,16 @@ def mode_apply(indir: str) -> int:
                 rec["age_days"] = r["age_days"]
 
     p = st.pop("pending", {})
+    sent += p.get("requests", 0)
+    refused += p.get("refused", 0)
+    used = throttle_level(st)
+    st["throttle"] = next_throttle(st.get("throttle"), sent, refused)
+    print(f"requests: {sent} sent, {refused} refused, level {used:.2f} -> "
+          f"{st['throttle']['level']:.2f}", flush=True)
     st["events"].append({"at": now, "cycle": st["cycle"], "sharded": True,
                          "seen": p.get("seen"), "absent": p.get("absent"),
                          "checked": sum(verdicts.values()),
+                         "requests": sent, "refused": refused, "level": used,
                          "verdicts": verdicts, "split": split,
                          **{k: p[k] for k in ("discovery", "aged_by_id", "bands_split",
                                               "overfull", "dropped_late", "promo_seen",

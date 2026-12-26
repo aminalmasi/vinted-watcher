@@ -42,8 +42,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(REPO, "data", "vc_cohort.jsonl")
 CSTATE = os.path.join(REPO, "data", "vc_cohort_state.json")
 
-WINDOW_DAYS = int(os.environ.get("VC_WINDOW_DAYS", "21"))
-PAGES = int(os.environ.get("VC_PAGES", "6"))
+WINDOW_DAYS = int(os.environ.get("VC_WINDOW_DAYS") or 21)
+PAGES = int(os.environ.get("VC_PAGES") or 6)
 GONE_AFTER = 2          # consecutive samples missing before we call it gone
 DROP_AFTER_DAYS = 75    # stop tracking; its outcome can no longer be observed
 

@@ -1,10 +1,10 @@
 /**
- * Cron trigger for the vinted-watcher GitHub Actions workflow.
+ * Cron trigger for the vinted-watcher GitHub Actions workflows.
  *
  * The scraping itself stays on GitHub Actions — only that host can reach the
  * DataImpulse proxy (the university network blocks it, and this Worker cannot
  * hold a residential proxy session anyway). All this does is say "run now"
- * every 20 minutes, because the two schedulers we tried were unusable:
+ * on the timetable in JOBS, because the two schedulers we tried were unusable:
  *   - GitHub's own `schedule:` fired once in 3.5 hours instead of ~10 times.
  *   - User cron on the cluster login node installs but never executes.
  *
@@ -15,11 +15,17 @@
 
 const OWNER = "aminalmasi";
 const REPO = "vinted-watcher";
-const WORKFLOW = "watch.yml";
+// Which workflow each cron trigger starts. Keys must match wrangler.toml exactly.
+const JOBS = {
+  "0 */3 * * *": "vinted-track-split.yml",     // 00:00, 03:00, ... and
+  "30 1-22/3 * * *": "vinted-track-split.yml", // 01:30, 04:30, ... = every 90 min
+  "20 */4 * * *": "vestiaire-watch.yml",
+};
+const ALLOWED = new Set(Object.values(JOBS));
 const REF = "main";
 
-async function dispatch(env) {
-  const url = `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${WORKFLOW}/dispatches`;
+async function dispatch(env, workflow) {
+  const url = `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${workflow}/dispatches`;
   const res = await fetch(url, {
     method: "POST",
     headers: {
@@ -35,8 +41,8 @@ async function dispatch(env) {
 
   // 204 No Content is success for this endpoint.
   if (res.status === 204) {
-    console.log("dispatched watch.yml");
-    return { ok: true, status: 204 };
+    console.log(`dispatched ${workflow}`);
+    return { ok: true, status: 204, workflow };
   }
   const body = await res.text();
   console.log(`dispatch FAILED: ${res.status} ${body}`);
@@ -92,10 +98,15 @@ async function handleEbayDeletion(request) {
 export default {
   // Fired by the cron trigger in wrangler.toml.
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(dispatch(env));
+    const workflow = JOBS[event.cron];
+    if (!workflow) {
+      console.log(`no workflow for cron "${event.cron}"`);
+      return;
+    }
+    ctx.waitUntil(dispatch(env, workflow));
   },
 
-  // Manual test: curl "https://<worker>.workers.dev/?key=<TRIGGER_KEY>"
+  // Manual test: curl "https://<worker>.workers.dev/?key=<TRIGGER_KEY>&workflow=vestiaire-watch.yml"
   // Key-gated so a stray crawler cannot spam your Actions minutes.
   async fetch(request, env) {
     // eBay's account-deletion endpoint must answer unauthenticated: they send
@@ -108,7 +119,11 @@ export default {
     if (!env.TRIGGER_KEY || key !== env.TRIGGER_KEY) {
       return new Response("not found\n", { status: 404 });
     }
-    const result = await dispatch(env);
+    const workflow = new URL(request.url).searchParams.get("workflow");
+    if (!ALLOWED.has(workflow)) {
+      return new Response("unknown workflow\n", { status: 400 });
+    }
+    const result = await dispatch(env, workflow);
     return new Response(JSON.stringify(result) + "\n", {
       status: result.ok ? 200 : 502,
       headers: { "Content-Type": "application/json" },

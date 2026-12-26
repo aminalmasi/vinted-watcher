@@ -63,11 +63,40 @@ concurrency: { group: vinted-track, cancel-in-progress: false }
 permissions: { contents: write }
 
 jobs:
+  # Minimum spacing between cycles, whoever triggers them (cluster cron,
+  # Cloudflare, GitHub's own schedule). Vinted has refused part of every cycle
+  # since 2026-12-20, so the pace is set here, in one place, at 90 minutes.
+  # A gated or cancelled run does not count as a cycle.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { actions: read }
+    outputs:
+      go: ${{ steps.gap.outputs.go }}
+    steps:
+      - id: gap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIN_GAP_MIN: '85'
+          FORCE: ${{ inputs.report }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/vinted-track-split.yml/runs?per_page=50&status=completed" \
+            --jq '[.workflow_runs[] | select(.conclusion != "cancelled")
+                   | select((.updated_at | fromdate) - (.run_started_at | fromdate) > 300)
+                   | .run_started_at | fromdate] | max // 0')
+          since=$(( ( $(date +%s) - last ) / 60 ))
+          go=true
+          if [ "$FORCE" != "true" ] && [ "$since" -lt "$MIN_GAP_MIN" ]; then go=false; fi
+          echo "last cycle started ${since}m ago (min ${MIN_GAP_MIN}m) -> go=$go"
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+
   # Discovery is sharded too, because a block costs COVERAGE here, not just
   # time: one blocked run returned 7,057 of 21,719 listings and seven brands
   # went unswept. Two shards halve the worst case, and each draws its own IP,
   # so a bad address takes out five brands instead of ten.
   discover:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -190,8 +219,8 @@ jobs:
   # If it also draws badly it gives up cheaply and nothing is worse than
   # before.
   rescue:
-    needs: check
-    if: always()
+    needs: [gate, check]
+    if: always() && needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 28
     env:
@@ -228,8 +257,8 @@ jobs:
           retention-days: 3
 
   apply:
-    needs: [check, rescue]
-    if: always()
+    needs: [gate, check, rescue]
+    if: always() && needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -275,8 +304,8 @@ jobs:
   # page - and nothing runs on the cluster, which just downloads the sealed
   # pack later (scheduler/pull_photos.sh).
   photos:
-    needs: apply
-    if: always()
+    needs: [gate, apply]
+    if: always() && needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:

@@ -2,11 +2,10 @@ name = "vinted-watcher-cron"
 main = "src/worker.js"
 compatibility_date = "2026-07-01"
 
-# Hourly. Was */20, but bursts of requests are what got our proxy exits blocked
-# from vinted.it. The watcher also enforces a 50-minute floor itself, so a
-# faster trigger would just produce skipped runs.
+# Vinted every 90 minutes (two lines), Vestiaire every 4 hours. Each line must
+# match a key of JOBS in src/worker.js.
 [triggers]
-crons = ["0 * * * *"]
+crons = ["0 */3 * * *", "30 1-22/3 * * *", "20 */4 * * *"]
 
 # No secrets here — GITHUB_TOKEN and TRIGGER_KEY are set with
 # `wrangler secret put`, so nothing sensitive lands in this public repo.

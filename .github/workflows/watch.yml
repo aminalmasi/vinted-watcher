@@ -39,7 +39,40 @@ jobs:
           python-version: '3.12'
       - run: pip install --quiet -r requirements.txt
 
+      - name: Proxyrack diagnostic
+        env:
+          PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
+        run: |
+          python - <<'PY'
+          import os, time, requests
+          key = os.environ.get("PROXYRACK_KEY_1")
+          if not key:
+              raise SystemExit("Missing credential")
+          targets = [
+              ("homepage", "https://www.vinted.it/"),
+              ("catalog", "https://www.vinted.it/api/v2/catalog/items?per_page=1&page=1"),
+          ]
+          for name, url in targets:
+              start = time.monotonic()
+              try:
+                  r = requests.get("https://scrape.proxyrack.net/api/v1/", params={"api_key": key, "url": url, "device_type": "desktop", "premium": "true"}, timeout=(15, 180), allow_redirects=False)
+              except requests.RequestException as exc:
+                  print(name, type(exc).__name__, round(time.monotonic()-start, 1), flush=True)
+                  continue
+              print(name, "status", r.status_code, "seconds", round(time.monotonic()-start, 1), "type", r.headers.get("content-type", ""), "bytes", len(r.content), flush=True)
+              if r.status_code in (401, 403, 429):
+                  print("Stopping on authentication, access or rate-limit response")
+                  break
+              if name == "catalog":
+                  try:
+                      body = r.json()
+                      print("Valid catalog schema:", isinstance(body, dict) and isinstance(body.get("items"), list))
+                  except ValueError:
+                      print("Not JSON")
+          PY
+
       - name: Poll Vinted and report sold listings
+        if: false
         env:
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
@@ -49,7 +82,7 @@ jobs:
         run: python run.py ${{ (github.ref != 'refs/heads/main' || inputs.dry_run) && '--dry-run' || '' }} ${{ inputs.force && '--force' || '' }}
 
       - name: Persist state
-        if: github.ref == 'refs/heads/main' && !inputs.dry_run
+        if: false
         run: |
           git config user.name  'vinted-watcher[bot]'
           git config user.email 'vinted-watcher@users.noreply.github.com'

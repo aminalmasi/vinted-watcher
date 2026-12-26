@@ -46,8 +46,8 @@ def main() -> int:
             it["brand"], it["price"] = e.get("b"), e.get("p")
         if e.get("l") is not None:
             it["likes"].append(e["l"])
-        if e["e"] in ("sold", "gone"):
-            it["out"] = e["e"]
+        if e["e"] in ("sold", "gone", "end"):   # end: 75 days, no recorded sale
+            it["out"] = "sold" if e["e"] == "sold" else "gone"
             it["days"] = e.get("d")
 
     n = len(items)

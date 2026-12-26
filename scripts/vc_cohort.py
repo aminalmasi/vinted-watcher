@@ -11,10 +11,14 @@ over days, and records three kinds of event to data/vc_cohort.jsonl:
     new   first time we saw the listing, with its likes at that moment
     like  its like count changed (this is what builds a trajectory)
     sold  it turned up in the watcher's sold state, with days-to-sell
-    gone  it vanished without a recorded sale — delisted, or a sale we missed
+    end   75 days old with no recorded sale — unsold, delisted, or a sale we
+          missed; tracking stops here
 
-`gone` matters: treating those as "did not sell" would bias the result, so they
-are marked as censored and left for the analysis to handle honestly.
+`end` is censored, not "did not sell": the analysis must treat it that way.
+Missing from a sample means nothing on its own. A brand has far more live
+listings than the 288 sampled, so items drift in and out while still on sale;
+until 2026-12-26 two misses in a row were read as "gone" and the item dropped,
+which would have lost its later sale.
 
 Only CHANGES are appended, never a full daily dump, so the file grows with real
 information rather than with repetition.
@@ -44,7 +48,6 @@ CSTATE = os.path.join(REPO, "data", "vc_cohort_state.json")
 
 WINDOW_DAYS = int(os.environ.get("VC_WINDOW_DAYS") or 21)
 PAGES = int(os.environ.get("VC_PAGES") or 6)
-GONE_AFTER = 2          # consecutive samples missing before we call it gone
 DROP_AFTER_DAYS = 75    # stop tracking; its outcome can no longer be observed
 
 log = logging.getLogger("cohort")
@@ -101,7 +104,7 @@ def main() -> int:
     except (OSError, ValueError):
         sold_state = {}
 
-    events, seen_now = [], set()
+    events = []
     for bid, name in BRANDS.items():
         items = sample(bid, gte)
         log.info("%-20s sampled %4d live", name, len(items))
@@ -110,16 +113,14 @@ def main() -> int:
             likes = it.get("likes")
             if not pid or likes is None:
                 continue
-            seen_now.add(pid)
             rec = cs.get(pid)
             if rec is None:
-                cs[pid] = {"l": likes, "miss": 0, "c": it.get("createdAt"),
+                cs[pid] = {"l": likes, "c": it.get("createdAt"),
                            "out": None}
                 events.append({"e": "new", "id": pid, "t": now, "b": name,
                                "p": round((it.get("price") or {}).get("cents", 0)/100, 2),
                                "l": likes, "c": it.get("createdAt")})
             else:
-                rec["miss"] = 0
                 if likes != rec.get("l"):
                     rec["l"] = likes
                     events.append({"e": "like", "id": pid, "t": now, "l": likes})
@@ -135,21 +136,17 @@ def main() -> int:
             events.append({"e": "sold", "id": pid, "t": now,
                            "l": s.get("likes"), "p": s.get("price"),
                            "d": s.get("days")})
-        elif pid not in seen_now and not STOP:
-            rec["miss"] = rec.get("miss", 0) + 1
-            if rec["miss"] >= GONE_AFTER:
-                rec["out"] = "gone"
-                events.append({"e": "gone", "id": pid, "t": now, "l": rec.get("l")})
+        elif rec.get("c") and rec["c"] < now - DROP_AFTER_DAYS * 86400:
+            rec["out"] = "end"
+            events.append({"e": "end", "id": pid, "t": now, "l": rec.get("l")})
 
-    # Retire items whose outcome can no longer be observed.
-    dropped = [k for k, v in cs.items()
-               if v.get("out") or (v.get("c") and v["c"] < now - DROP_AFTER_DAYS*86400)]
+    # Retire items whose outcome is settled or can no longer be observed.
+    dropped = [k for k, v in cs.items() if v.get("out")]
     for k in dropped:
         del cs[k]
 
     # Written even when a 429 cut the sample short: the state below is saved
-    # either way, so skipping this would lose those events for good. "gone" is
-    # never concluded from a partial sample (see the STOP check above).
+    # either way, so skipping this would lose those events for good.
     if events:
         with open(DATA, "a") as fh:
             for e in events:

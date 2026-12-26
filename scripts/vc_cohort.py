@@ -147,7 +147,10 @@ def main() -> int:
     for k in dropped:
         del cs[k]
 
-    if events and not STOP:
+    # Written even when a 429 cut the sample short: the state below is saved
+    # either way, so skipping this would lose those events for good. "gone" is
+    # never concluded from a partial sample (see the STOP check above).
+    if events:
         with open(DATA, "a") as fh:
             for e in events:
                 fh.write(json.dumps(e, separators=(",", ":")) + "\n")

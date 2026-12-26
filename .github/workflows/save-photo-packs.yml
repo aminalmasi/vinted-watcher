@@ -1,0 +1,50 @@
+name: save-photo-packs
+# Copies the encrypted photo packs (kept 7 days as artifacts) into the
+# 'photo-archive' release, where they do not expire. Nothing is decrypted and
+# nothing is deleted. Safe to run again: packs already saved are skipped.
+on:
+  push:
+    branches: [save-photo-packs]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: save-photo-packs
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: photo-archive
+    steps:
+      - name: Copy packs, oldest first
+        run: |
+          set -uo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease \
+            --title "photo archive (encrypted)" \
+            --notes "Encrypted photo packs of the shoe tracker. Not a software release." || exit 1
+          rid=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id)
+          have() { gh api --paginate "repos/$GH_REPO/releases/$rid/assets?per_page=100" --jq '.[]|select(.state=="uploaded")|[.name,.size]|@tsv'; }
+          gh api --paginate "repos/$GH_REPO/actions/artifacts?per_page=100&name=photos" \
+            --jq '.artifacts[]|select(.expired==false)|[.created_at,.id,.workflow_run.id]|@tsv' | sort > list
+          have > saved; new=0; skip=0; bad=0; : > sizes
+          while IFS=$'\t' read -r t a r; do
+            n="photos-$(tr -d ':-' <<< "$t")-$r.tar.enc"
+            if cut -f1 saved | grep -qxF "$n"; then skip=$((skip+1)); continue; fi
+            ok=0
+            for k in 1 2 3; do
+              rm -rf w; mkdir w
+              if gh api "repos/$GH_REPO/actions/artifacts/$a/zip" > w/a.zip && unzip -q w/a.zip -d w \
+                 && [ "$(head -c 8 w/photos.tar.enc)" = "Salted__" ] && mv w/photos.tar.enc "w/$n" \
+                 && gh release upload "$TAG" "w/$n" --clobber; then ok=1; break; fi
+              sleep 10
+            done
+            if [ $ok = 1 ]; then new=$((new+1)); printf '%s\t%s\n' "$n" "$(stat -c %s "w/$n")" >> sizes
+            else bad=$((bad+1)); echo "FAILED $n"; fi
+          done < list
+          have | sort > after; sort sizes > want
+          miss=$(comm -13 after want | wc -l)
+          echo "RESULT found=$(wc -l < list) new=$new skipped=$skip failed=$bad size_mismatch=$miss in_release=$(wc -l < after) bytes=$(awk -F'\t' '{s+=$2}END{print s}' after)"
+          [ $bad = 0 ] && [ "$miss" = 0 ]

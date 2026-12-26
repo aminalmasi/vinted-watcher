@@ -60,6 +60,19 @@ jobs:
                   print(name, type(exc).__name__, round(time.monotonic()-start, 1), flush=True)
                   continue
               print(name, "status", r.status_code, "seconds", round(time.monotonic()-start, 1), "type", r.headers.get("content-type", ""), "bytes", len(r.content), flush=True)
+              if name == "catalog" and r.status_code != 200:
+                  try:
+                      body = r.json()
+                      if isinstance(body, dict):
+                          for field in ("code", "error", "message", "status"):
+                              value = body.get(field)
+                              if isinstance(value, (str, int)):
+                                  import re
+                                  safe = str(value).replace(key, "[REDACTED]")
+                                  safe = re.sub(r"https?://\S+", "[URL]", safe)
+                                  print("Error", field, safe[:300].replace("\n", " "), flush=True)
+                  except ValueError:
+                      print("Error body is not JSON")
               if r.status_code in (401, 403, 429):
                   print("Stopping on authentication, access or rate-limit response")
                   break

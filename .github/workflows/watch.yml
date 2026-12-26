@@ -44,97 +44,51 @@ jobs:
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
         run: |
           python - <<'PY'
-          import os, re, json, time, requests
+          import os, time, requests
           from datetime import datetime, timezone
-          from decimal import Decimal
-          from urllib.parse import urljoin, urlsplit
-          from bs4 import BeautifulSoup
-          key = os.environ["PROXYRACK_KEY_1"]
-          base = "https://www.vinted.it"
+          from vintedwatch.html_adapter import parse_catalog, parse_detail, age, amount, condition
+          now = datetime(2026,12,26,17,0,tzinfo=timezone.utc)
+          assert age("30 min fa",now)==(int(now.timestamp())-1800,"minute")
+          assert age("7 hours ago",now)==(int(now.timestamp())-25200,"hour")
+          assert age("2 days ago",now)==(int(now.timestamp())-172800,"day")
+          assert age("unknown",now)==(None,None)
+          assert amount("€99.00")=="99.00"
+          assert amount("99,00 €")=="99.00"
+          assert condition("Ottime")=="Very good"
+          fixture = '<meta property="og:url" content="https://www.vinted.it/items/123-test"><meta property="og:title" content="Test | Vinted"><div itemprop="upload_date">30 min fa</div><img data-testid="item-photo-1" src="https://example.com/a.jpg"><img data-testid="item-photo-2" src="https://example.com/a.jpg">'
+          d = parse_detail(fixture,123,now)
+          assert d["title"]=="Test" and len(d["photo_urls"])==1 and d["photo_ts"] is None
+          try:
+              parse_catalog("<html></html>")
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("Empty catalog accepted")
+          print("Adapter unit checks passed")
+          key=os.environ["PROXYRACK_KEY_1"]
           def fetch(url):
-              start = time.monotonic()
+              start=time.monotonic()
               try:
-                  r = requests.get("https://scrape.proxyrack.net/api/v1/", params={"api_key":key,"url":url,"device_type":"desktop","premium":"true"},timeout=(15,180),allow_redirects=False)
+                  r=requests.get("https://scrape.proxyrack.net/api/v1/",params={"api_key":key,"url":url,"device_type":"desktop","premium":"true"},timeout=(15,180),allow_redirects=False)
               except requests.RequestException as exc:
                   raise SystemExit(type(exc).__name__)
-              print("HTTP", r.status_code, "seconds", round(time.monotonic()-start,1), flush=True)
-              if r.status_code != 200:
+              print("HTTP",r.status_code,"seconds",round(time.monotonic()-start,1),flush=True)
+              if r.status_code!=200:
                   raise SystemExit("Page unavailable; no inventory inference")
-              return BeautifulSoup(r.text, "html.parser")
-          def value(node):
-              if node is None:
-                  return None
-              return (node.get("content") or node.get("datetime") or node.get_text(" ",strip=True))[:300] or None
-          def amount(s):
-              if not s:
-                  return None
-              m = re.search(r"\d[\d.,\s]*", s)
-              if not m:
-                  return None
-              t = re.sub(r"\s+", "", m.group()).strip(".,")
-              if "," in t:
-                  t = t.replace(".", "").replace(",", ".")
-              try:
-                  return Decimal(t)
-              except Exception:
-                  return None
-          def https_image(node):
-              if node is None:
-                  return False
-              return urlsplit(node.get("src") or node.get("data-src") or "").scheme == "https"
-          def catalog(soup):
-              rows = {}
-              for card in soup.select('[data-testid^="product-item-id-"]'):
-                  m = re.fullmatch(r"product-item-id-(\d+)",card.get("data-testid",""))
-                  if not m:
-                      continue
-                  i = m.group(1)
-                  prefix = "product-item-id-" + i
-                  def get(suffix):
-                      return card.find(attrs={"data-testid":prefix+suffix})
-                  a = get("--overlay-link")
-                  href = urljoin(base, a.get("href","")) if a else ""
-                  u = urlsplit(href)
-                  if u.hostname != "www.vinted.it" or not re.match(r"/items/"+i+r"(?:-|/|$)",u.path):
-                      continue
-                  rows[i] = {"url":base+u.path,"title":value(get("--description-title")),"subtitle":value(get("--description-subtitle")),"price":value(get("--price-text")),"total":value(card.find(attrs={"data-testid":"total-combined-price"})),"image_https":https_image(get("--image--img"))}
-              return rows
-          query = base + "/catalog?search_text=christian+louboutin+shoes"
-          first = catalog(fetch(query+"&page=1"))
-          second = catalog(fetch(query+"&page=2"))
-          print("Page counts",len(first),len(second),"overlap",len(first.keys() & second.keys()))
-          if not first or not (second.keys()-first.keys()):
-              raise SystemExit("Pagination or card parsing not verified")
-          for field in ("title","subtitle","price","total","image_https"):
-              print("Catalog completeness",field,sum(bool(x[field]) for x in first.values()),"/",len(first))
-          valid_prices = sum(amount(x["price"]) is not None for x in first.values())
-          valid_totals = sum(amount(x["price"]) is not None and amount(x["total"]) is not None and amount(x["total"]) >= amount(x["price"]) for x in first.values())
-          print("Valid numeric prices",valid_prices,"valid total comparisons",valid_totals)
-          print("Observed UTC",datetime.now(timezone.utc).isoformat())
-          for n,(i,row) in enumerate(list(first.items())[:3],1):
-              print("Sample",n,"catalog values",json.dumps({k:v for k,v in row.items() if k!="url"},ensure_ascii=True))
-              soup = fetch(row["url"])
-              def meta(k):
-                  return value(soup.find("meta",attrs={"property":k}))
-              props = {}
-              for field in ("title","name","size","status","color","upload_date"):
-                  props[field] = list(dict.fromkeys(v for node in soup.find_all(attrs={"itemprop":field}) if (v:=value(node))))
-              print("Item field values",json.dumps(props,ensure_ascii=True))
-              print("Item OG title",json.dumps(meta("og:title"),ensure_ascii=True))
-              canonical = meta("og:url") or ""
-              print("Item ID matches",bool(re.match(r"/items/"+i+r"(?:-|/|$)",urlsplit(canonical).path)))
-              print("Photo elements",len(soup.select('img[data-testid^="item-photo-"]')),"HTTPS photos",sum(https_image(x) for x in soup.select('img[data-testid^="item-photo-"]')))
-              for node in soup.find_all(attrs={"itemprop":"upload_date"}):
-                  print("Upload date evidence",json.dumps({"tag":node.name,"text":value(node),"datetime":node.get("datetime"),"content":node.get("content"),"title":node.get("title")},ensure_ascii=True))
-              # Inspect explicitly named timestamp metadata only; never dump scripts or user records.
-              for field in ("datePublished","dateCreated","dateModified"):
-                  for node in soup.find_all(attrs={"itemprop":field}):
-                      print("Explicit timestamp",field,json.dumps(value(node),ensure_ascii=True))
-              for field in ("article:published_time","article:modified_time"):
-                  if meta(field):
-                      print("Explicit timestamp",field,json.dumps(meta(field),ensure_ascii=True))
-          print("Photo upload timestamp not verified unless independently exposed; publication semantics require ground truth.")
-          print("Diagnostic only; no state or notifications")
+              return r.text
+          base="https://www.vinted.it/catalog?search_text=christian+louboutin+shoes"
+          a=parse_catalog(fetch(base+"&page=1"))
+          b=parse_catalog(fetch(base+"&page=2"))
+          overlap={x["id"] for x in a}&{x["id"] for x in b}
+          print("Catalog counts",len(a),len(b),"overlap",len(overlap))
+          if not ({x["id"] for x in b}-{x["id"] for x in a}):
+              raise SystemExit("Pagination not verified")
+          for field in a[0]:
+              print("Field completeness",field,sum(x.get(field) is not None and x.get(field)!=[] for x in a),"/",len(a))
+          for row in a[:3]:
+              d=parse_detail(fetch(row["url"]),row["id"])
+              print("Detail checks",{"title_present":bool(d["title"]),"brand_matches":d["brand"]==row["brand"],"size_matches":d["size"]==row["size"],"condition_matches":d["condition"]==row["condition"],"unique_photo_urls":len(d["photo_urls"]),"upload_date_raw":d["upload_date_raw"],"estimated_upload_ts":d["estimated_upload_ts"],"precision":d["upload_time_precision"]})
+          print("Adapter diagnostic complete; no state or notifications")
           PY
 
       - name: Poll Vinted and report sold listings

@@ -257,6 +257,19 @@ class VintedClient:
         Returns None if the page could not be fetched — the caller must not
         confuse that with an empty page, which means "end of results".
         """
+        if self.oracle_keys:
+            from .html_adapter import parse_catalog
+            self.last_pagination = {}
+            query = dict(params, page=page)
+            r = self._get(BASE + "/catalog", params=query)
+            if r is None:
+                return None
+            try:
+                rows = parse_catalog(r.text)
+            except ValueError as exc:
+                log.warning("HTML catalog page %d rejected: %s", page, exc)
+                return None
+            return [dict(row, _html_adapter=True) for row in rows]
         if not self.has_token:
             self.bootstrap()
         query = dict(params, page=page)
@@ -305,7 +318,7 @@ class VintedClient:
 
         Returns True (still listed), False (gone), or None (could not tell).
         """
-        if not seller_id:
+        if self.oracle_keys or not seller_id:
             return None
         # Each page is ~1.2 MB (a wardrobe entry is ~13 KB), so scanning deep
         # closets is the single most expensive thing this watcher can do. Two
@@ -346,7 +359,7 @@ class VintedClient:
         left that separates SOLD from HIDDEN/REMOVED, now that the item page —
         the one place carrying item_closing_action — is blocked.
         """
-        if not seller_id:
+        if self.oracle_keys or not seller_id:
             return None
         r = self._get(f"{BASE}/api/v2/users/{seller_id}", tries=3, retry_statuses=(429,),
                       headers={"Accept": "application/json", "Referer": BASE + "/"})
@@ -383,6 +396,8 @@ class VintedClient:
 
         Returns 'sold', 'removed', 'live', or 'unknown'.
         """
+        if self.oracle_keys:
+            return "unknown"
         # Ask for the page the way a browser would; a bare GET gets thrown a
         # 403 far more readily.
         headers = {
@@ -473,6 +488,8 @@ class VintedClient:
 
 def parse_item(raw: dict) -> dict:
     """Keep only metadata — never images (brief: keep stored data small)."""
+    if raw.get("_html_adapter"):
+        return {k: v for k, v in raw.items() if k != "_html_adapter"}
     price = raw.get("price") or {}
     total = raw.get("total_item_price") or {}
     photo = raw.get("photo") or {}

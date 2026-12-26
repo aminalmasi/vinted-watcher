@@ -50,7 +50,7 @@ jobs:
               raise SystemExit("Missing credential")
           targets = [
               ("homepage", "https://www.vinted.it/"),
-              ("catalog", "https://www.vinted.it/api/v2/catalog/items?per_page=1&page=1"),
+              ("catalog", "https://www.vinted.it/catalog?search_text=christian+louboutin+shoes"),
           ]
           for name, url in targets:
               start = time.monotonic()
@@ -77,11 +77,35 @@ jobs:
                   print("Stopping on authentication, access or rate-limit response")
                   break
               if name == "catalog":
-                  try:
-                      body = r.json()
-                      print("Valid catalog schema:", isinstance(body, dict) and isinstance(body.get("items"), list))
-                  except ValueError:
-                      print("Not JSON")
+                  if r.status_code != 200:
+                      raise SystemExit("Catalog unavailable")
+                  from html.parser import HTMLParser
+                  from urllib.parse import urlsplit
+                  import re
+                  class Inspect(HTMLParser):
+                      def __init__(self):
+                          super().__init__()
+                          self.ids = set()
+                          self.images = 0
+                          self.structured = 0
+                      def handle_starttag(self, tag, attrs):
+                          a = dict(attrs)
+                          if tag == "a":
+                              path = urlsplit(a.get("href") or "").path
+                              m = re.match(r"/items/(\d+)(?:-|/|$)", path)
+                              if m:
+                                  self.ids.add(m.group(1))
+                          if tag == "img" and a.get("src"):
+                              self.images += 1
+                          if tag == "script" and a.get("type") in ("application/ld+json", "application/json"):
+                              self.structured += 1
+                  p = Inspect()
+                  p.feed(r.text)
+                  print("Distinct listing links:", len(p.ids))
+                  print("Image elements:", p.images)
+                  print("Structured JSON scripts:", p.structured)
+                  if not p.ids:
+                      raise SystemExit("No listing links verified; do not treat as empty inventory")
           PY
 
       - name: Poll Vinted and report sold listings

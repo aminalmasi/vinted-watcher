@@ -1,4 +1,9 @@
-# Cloudflare Worker — 20-minute trigger
+# Cloudflare Worker — trigger
+
+> **Changed 2026-12-26:** starts `vinted-track-split.yml` every 90 minutes and
+> `vestiaire-watch.yml` every 4 hours, replacing the cluster cron. The old
+> `watch.yml` is no longer triggered. Sections below dated July describe the
+> earlier hourly setup; the setup and deploy steps still apply.
 
 Replaces the cluster as the clock. The Worker does **no scraping**: it POSTs to
 the GitHub API so Actions runs one poll. Everything else is unchanged.
@@ -39,10 +44,10 @@ wrangler deploy
 
 ```bash
 # manual fire — expect {"ok":true,"status":204}
-curl "https://vinted-watcher-cron.<your-subdomain>.workers.dev/?key=<TRIGGER_KEY>"
+curl "https://vinted-watcher-cron.<your-subdomain>.workers.dev/?key=<TRIGGER_KEY>&workflow=vestiaire-watch.yml"
 
 # then confirm GitHub received it
-gh run list --workflow=watch.yml --limit 3
+gh run list --workflow=vestiaire-watch.yml --limit 3
 ```
 
 Wait one 20-minute boundary and check again — a new run with event

@@ -70,7 +70,9 @@ def digest(st: dict, now: float) -> tuple[str, dict]:
     hours = max(1, round((now - since) / 3600))
     sales = sales_since(st, since)
     cycles = sum(1 for ev in st.get("events", []) if (ev.get("at") or 0) > since)
-    stats = {"hours": hours, "sales": len(sales), "cycles": cycles,
+    blind = sum(1 for ev in st.get("events", [])
+                if (ev.get("at") or 0) > since and not ev.get("seen"))
+    stats = {"hours": hours, "sales": len(sales), "cycles": cycles, "blind": blind,
              "tracked": len(st.get("tracked", {}))}
     if not sales:
         return (f"👟 <b>Vinted scarpe</b> — nessuna vendita confermata nelle ultime {hours}h "
@@ -117,8 +119,11 @@ def digest(st: dict, now: float) -> tuple[str, dict]:
     if top:
         parts += ["", "💎 <b>Più cari venduti entro 3 giorni</b>", "\n".join(top)]
     health = f"🩺 {cycles} scansioni · {stats['tracked']:,} scarpe seguite".replace(",", ".")
-    if cycles < 0.8 * hours * 2:            # one cycle every 30 minutes expected
-        health = "⚠️ " + health + f" (attese ~{hours * 2})"
+    expected = max(1, round(hours / 1.5))   # one cycle every 90 minutes
+    if cycles < 0.8 * expected:
+        health = "⚠️ " + health + f" (attese ~{expected})"
+    if blind:                               # discovery refused: nothing was seen
+        health += f"\n⚠️ {blind} scansioni a vuoto (Vinted ha rifiutato la ricerca)"
     parts += ["", health]
     return "\n".join(parts), stats
 

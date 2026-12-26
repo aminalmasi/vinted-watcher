@@ -24,12 +24,18 @@ def age(value, observed):
     """Estimate displayed age, not verified publication time."""
     value = re.sub(r"^(?:an?|un)\s+", "1 ", (value or "").casefold())
     value = re.sub(r"^un[’\x27]ora", "1 ora", value)
-    m = re.fullmatch(r"(\d+)\s*(min(?:ute?s?)?|hours?|days?|or[ae]|giorn[oi]|minut[oi])\s*(ago|fa)", (value or "").casefold())
+    m = re.fullmatch(r"(\d+)\s*(min(?:ute?s?)?|hours?|days?|weeks?|months?|years?|or[ae]|giorn[oi]|minut[oi]|settiman[ae]|mes[ei]|ann[oi])\s*(ago|fa)", (value or "").casefold())
     if not m:
         return None, None
     unit = m[2]
     precision = "minute" if unit.startswith("min") else "hour" if unit.startswith(("hour","or")) else "day"
-    seconds = int(m[1]) * {"minute":60,"hour":3600,"day":86400}[precision]
+    if unit.startswith(("week", "settiman")):
+        precision = "week"
+    elif unit.startswith(("month", "mes")):
+        precision = "month"
+    elif unit.startswith(("year", "ann")):
+        precision = "year"
+    seconds = int(m[1]) * {"minute":60,"hour":3600,"day":86400,"week":604800,"month":2592000,"year":31536000}[precision]
     return int(observed.timestamp()) - seconds, precision
 
 def val(node):

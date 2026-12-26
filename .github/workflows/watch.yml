@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   watch:
@@ -39,98 +39,11 @@ jobs:
           python-version: '3.12'
       - run: pip install --quiet -r requirements.txt beautifulsoup4
 
-      - name: Proxyrack diagnostic
-        env:
-          PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
-        run: |
-          python - <<'PY'
-          import os, time, requests
-          from datetime import datetime, timezone
-          from vintedwatch.html_adapter import parse_catalog, parse_detail, age, amount, condition
-          from vintedwatch.client import VintedClient, parse_item
-          now = datetime(2026,12,26,17,0,tzinfo=timezone.utc)
-          assert age("30 min fa",now)==(int(now.timestamp())-1800,"minute")
-          assert age("7 hours ago",now)==(int(now.timestamp())-25200,"hour")
-          assert age("2 days ago",now)==(int(now.timestamp())-172800,"day")
-          assert age("unknown",now)==(None,None)
-          assert amount("€99.00")=="99.00"
-          assert amount("99,00 €")=="99.00"
-          assert condition("Ottime")=="Very good"
-          fixture = '<meta property="og:url" content="https://www.vinted.it/items/123-test"><meta property="og:title" content="Test | Vinted"><div itemprop="upload_date">30 min fa</div><img data-testid="item-photo-1" src="https://example.com/a.jpg"><img data-testid="item-photo-2" src="https://example.com/a.jpg">'
-          d = parse_detail(fixture,123,now)
-          assert d["title"]=="Test" and len(d["photo_urls"])==1 and d["photo_ts"] is None
-          try:
-              parse_catalog("<html></html>")
-          except ValueError:
-              pass
-          else:
-              raise AssertionError("Empty catalog accepted")
-          print("Adapter unit checks passed")
-          key=os.environ["PROXYRACK_KEY_1"]
-          def fetch(url):
-              start=time.monotonic()
-              try:
-                  r=requests.get("https://scrape.proxyrack.net/api/v1/",params={"api_key":key,"url":url,"device_type":"desktop","premium":"true"},timeout=(15,180),allow_redirects=False)
-              except requests.RequestException as exc:
-                  raise SystemExit(type(exc).__name__)
-              print("HTTP",r.status_code,"seconds",round(time.monotonic()-start,1),flush=True)
-              if r.status_code!=200:
-                  raise SystemExit("Page unavailable; no inventory inference")
-              return r.text
-          base="https://www.vinted.it/catalog?search_text=christian+louboutin+shoes"
-          client = VintedClient()
-          params = {"search_text": "christian louboutin shoes"}
-          a = client.search(params, page=1)
-          b = client.search(params, page=2)
-          assert a and b, "Integrated catalog search failed"
-          a = [parse_item(row) for row in a]
-          b = [parse_item(row) for row in b]
-          assert client.check_sold(a[0]["id"], a[0]["url"]) == "unknown"
-          assert client.seller_counters(123) is None
-          assert client.still_listed(a[0]["id"], 123) is None
-          assert age("an hour ago", now) == (int(now.timestamp())-3600, "hour")
-          assert age("a day ago", now) == (int(now.timestamp())-86400, "day")
-          print("Integrated client checks passed")
-          overlap={x["id"] for x in a}&{x["id"] for x in b}
-          print("Catalog counts",len(a),len(b),"overlap",len(overlap))
-          if not ({x["id"] for x in b}-{x["id"] for x in a}):
-              raise SystemExit("Pagination not verified")
-          for field in a[0]:
-              print("Field completeness",field,sum(x.get(field) is not None and x.get(field)!=[] for x in a),"/",len(a))
-          for row in a[:3]:
-              d=parse_detail(fetch(row["url"]),row["id"])
-              print("Detail checks",{"title_present":bool(d["title"]),"brand_matches":d["brand"]==row["brand"],"size_matches":d["size"]==row["size"],"condition_matches":d["condition"]==row["condition"],"unique_photo_urls":len(d["photo_urls"]),"upload_date_raw":d["upload_date_raw"],"estimated_upload_ts":d["estimated_upload_ts"],"precision":d["upload_time_precision"]})
-          print("Adapter diagnostic complete; no state or notifications")
-          PY
-
-      - name: Poll Vinted and report sold listings
-        if: false
+      - name: Three-oracle benchmark
         env:
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
           PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python run.py ${{ (github.ref != 'refs/heads/main' || inputs.dry_run) && '--dry-run' || '' }} ${{ inputs.force && '--force' || '' }}
-
-      - name: Persist state
-        if: false
         run: |
-          git config user.name  'vinted-watcher[bot]'
-          git config user.email 'vinted-watcher@users.noreply.github.com'
-          git add data/state.json
-          if git diff --cached --quiet; then
-            echo "no state change"
-          else
-            git commit -m "state: $(date -u +%Y-%m-%dT%H:%MZ)"
-            # Another run may have landed while we polled. state.json cannot be
-            # merged line-by-line, so on conflict keep the state this run just
-            # computed (-X theirs favours the commit being replayed). Losing the
-            # other run's counters is recoverable; failing the step threw away a
-            # whole sweep's work.
-            git pull --rebase -X theirs --autostash origin main \
-              || { git rebase --abort || true; git fetch origin main; \
-                   git reset --soft origin/main; git add data/state.json; \
-                   git commit -m "state: $(date -u +%Y-%m-%dT%H:%MZ) (recovered)"; }
-            git push origin main
-          fi
+          python -m compileall -q run.py vintedwatch
+          python -m vintedwatch.benchmark

@@ -22,6 +22,8 @@ def amount(value):
 
 def age(value, observed):
     """Estimate displayed age, not verified publication time."""
+    value = re.sub(r"^(?:an?|un)\s+", "1 ", (value or "").casefold())
+    value = re.sub(r"^un[’\x27]ora", "1 ora", value)
     m = re.fullmatch(r"(\d+)\s*(min(?:ute?s?)?|hours?|days?|or[ae]|giorn[oi]|minut[oi])\s*(ago|fa)", (value or "").casefold())
     if not m:
         return None, None

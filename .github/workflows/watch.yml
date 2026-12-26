@@ -47,6 +47,7 @@ jobs:
           import os, time, requests
           from datetime import datetime, timezone
           from vintedwatch.html_adapter import parse_catalog, parse_detail, age, amount, condition
+          from vintedwatch.client import VintedClient, parse_item
           now = datetime(2026,12,26,17,0,tzinfo=timezone.utc)
           assert age("30 min fa",now)==(int(now.timestamp())-1800,"minute")
           assert age("7 hours ago",now)==(int(now.timestamp())-25200,"hour")
@@ -77,8 +78,19 @@ jobs:
                   raise SystemExit("Page unavailable; no inventory inference")
               return r.text
           base="https://www.vinted.it/catalog?search_text=christian+louboutin+shoes"
-          a=parse_catalog(fetch(base+"&page=1"))
-          b=parse_catalog(fetch(base+"&page=2"))
+          client = VintedClient()
+          params = {"search_text": "christian louboutin shoes"}
+          a = client.search(params, page=1)
+          b = client.search(params, page=2)
+          assert a and b, "Integrated catalog search failed"
+          a = [parse_item(row) for row in a]
+          b = [parse_item(row) for row in b]
+          assert client.check_sold(a[0]["id"], a[0]["url"]) == "unknown"
+          assert client.seller_counters(123) is None
+          assert client.still_listed(a[0]["id"], 123) is None
+          assert age("an hour ago", now) == (int(now.timestamp())-3600, "hour")
+          assert age("a day ago", now) == (int(now.timestamp())-86400, "day")
+          print("Integrated client checks passed")
           overlap={x["id"] for x in a}&{x["id"] for x in b}
           print("Catalog counts",len(a),len(b),"overlap",len(overlap))
           if not ({x["id"] for x in b}-{x["id"] for x in a}):

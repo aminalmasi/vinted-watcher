@@ -1,4 +1,4 @@
-"""Five-hour, in-memory Oracle experiment. Never save production state."""
+"""One-hour, in-memory Oracle experiment. Never save production state."""
 import json
 import os
 import sys
@@ -136,7 +136,7 @@ def main():
     active, closed = {}, set()
     candidates, returned, attempted = set(), set(), set()
     stop = Event()
-    deadline = time.monotonic() + 5 * 3600
+    deadline = time.monotonic() + 3600
     print("bands", len(units), "clock_latest", points[-1], flush=True)
     while time.monotonic() < deadline:
         start = time.monotonic()

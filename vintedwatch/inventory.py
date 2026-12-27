@@ -1,6 +1,8 @@
 """One-hour, in-memory Oracle experiment. Never save production state."""
 import json
 import os
+import re
+from queue import Empty, SimpleQueue
 import sys
 import time
 from collections import Counter, defaultdict
@@ -100,11 +102,31 @@ def reconcile(active, closed, rows, spans, floor):
     return sorted(queue, key=lambda i: active[i].get("checked", 0))
 
 
+def paid_limit():
+    # Reuse the existing manual watch inputs. Never charge scheduled runs or reruns.
+    if (os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.getenv("GITHUB_REF") != "refs/heads/feature/proxyrack-oracle"
+            or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
+        return 0
+    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("inputs") or {}
+    if str(inputs.get("force")).lower() != "true" or str(inputs.get("dry_run")).lower() != "false":
+        return 0
+    return 60
+
+
+def remaining(work):
+    while True:
+        try:
+            yield work.get_nowait()
+        except Empty:
+            return
+
+
 def main():
     keys = [os.getenv(f"PROXYRACK_KEY_{i}") for i in range(1, 4)]
-    budget = int(os.getenv("RESIDENTIAL_CHECK_LIMIT", "0"))
-    if not 0 <= budget <= 20:
-        raise SystemExit("Residential limit must be 0..20 per run")
+    budget = paid_limit()
+    if not 0 <= budget <= 60:
+        raise SystemExit("Residential limit must be 0..60 per run")
     proxy = os.getenv("PROXY_URL") if budget else None
     if not all(keys) or len(set(keys)) != 3 or (budget and not (proxy or "").strip()):
         raise SystemExit("Require three distinct Oracle keys and PROXY_URL for paid checks")
@@ -112,7 +134,17 @@ def main():
 
     class VerificationSession(requests.Session):
         def get(self, url, **kwargs):
-            return super().get(url, allow_redirects=False, **kwargs)
+            if totals["residential_attempts"] >= budget or time.monotonic() >= deadline:
+                raise requests.RequestException("Verification window closed")
+            totals["residential_attempts"] += 1
+            response = super().get(url, allow_redirects=False, **kwargs)
+            if response.status_code == 200:
+                body = response.text.replace(chr(92) + '"', '"')
+                identity = re.search(r'"item_id"\s*:\s*"?(\d+)', body)
+                expected = url.rsplit("/", 1)[-1].partition("-")[0]
+                self.matches = bool(identity and identity[1] == expected)
+                self.in_stock = bool(re.search(r'"availability"\s*:\s*"[^"]*InStock"', body, re.I))
+            return response
 
     session = VerificationSession()
     session.trust_env = False
@@ -120,7 +152,10 @@ def main():
     totals = Counter(residential_attempts=0, proxy_body_bytes=0)
 
     def measure(response, **kwargs):
-        totals["proxy_body_bytes"] += len(response.content) and response.raw.tell()
+        try:
+            _ = response.content
+        finally:
+            totals["proxy_body_bytes"] += response.raw.tell() or 0
         if response.status_code in REFUSED:
             raise SystemExit(f"Verification refused HTTP {response.status_code}")
         return response
@@ -140,11 +175,15 @@ def main():
     print("bands", len(units), "clock_latest", points[-1], flush=True)
     while time.monotonic() < deadline:
         start = time.monotonic()
+        start_wall = time.time()
         floor = tracker.id_at(time.time() - 3.5 * DAY, points)
         rows, spans, stats = {}, defaultdict(list), Counter()
+        work = SimpleQueue()
+        for unit in units:
+            work.put(unit)
         with ThreadPoolExecutor(3) as pool:
-            jobs = [pool.submit(scan, key, units[i::3], brands, floor, stop, deadline)
-                    for i, key in enumerate(keys)]
+            jobs = [pool.submit(scan, key, remaining(work), brands, floor, stop, deadline)
+                    for key in keys]
             for job in jobs:
                 found, covered, counts = job.result()
                 stats.update(counts)
@@ -153,10 +192,19 @@ def main():
                 for iid, rec in found.items():
                     if rec or iid not in rows:
                         rows[iid] = rec
+        if not stop.is_set() and time.monotonic() >= deadline:
+            print("excluded_deadline_sweep", dict(stats), flush=True)
+            break
         if stop.is_set() or not rows:
             raise SystemExit(f"Discovery stopped {dict(stats)}")
         returned.update(candidates.intersection(rows))
+        now = time.time()
         queue = reconcile(active, closed, rows, spans, floor)
+        for iid in rows.keys() & active.keys():
+            active[iid]["last_seen"] = start_wall
+        for rec in active.values():
+            if rec["misses"] == 1:
+                rec["first_missing"] = now
         cutoff = tracker.id_at(time.time() - 3 * DAY, points)
         fresh = {i for i in queue if i >= cutoff} - candidates
         candidates.update(fresh)
@@ -168,27 +216,39 @@ def main():
             if time.monotonic() >= deadline:
                 break
             attempted.add(iid)
-            totals["residential_attempts"] += 1
+            session.matches = session.in_stock = False
             rec = active[iid]
             rec["checked"] = time.time()
             state, detail = tracker.check_state(session, iid, rec["slug"])
-            if state == "sold" and (detail.get("reserved") is not False
+            if state in ("sold", "live", "reserved") and not session.matches:
+                state = "identity_unverified"
+            if state == "sold" and (session.in_stock or detail.get("reserved") is not False
                                     or "instock" in str(detail.get("availability")).lower()):
                 state = "unknown"
             if state == "sold":
                 state = "likely_sold"
             totals[state] += 1
             if state == "likely_sold":
-                age = time.time() - tracker.time_of(iid, points)
-                within = 0 <= age <= 3 * DAY
-                totals["sold_estimated_72h"] += int(within)
-                print("likely_sale", iid, rec["brand"], "estimated_hours_at_check", round(age/3600, 2),
-                      "photos", json.dumps(detail["extra"]["photos"]), flush=True)
+                uploaded = tracker.time_of(iid, points)
+                lower = (rec["last_seen"] - uploaded) / 3600
+                upper = (rec["first_missing"] - uploaded) / 3600
+                photos = list(dict.fromkeys(u for u in detail["extra"]["photos"]
+                                            if isinstance(u, str) and u.startswith("https://")))
+                totals["sold_estimated_72h"] += int(0 <= lower <= upper <= 72)
+                totals["with_photo_urls"] += bool(photos)
+                totals["photo_urls"] += len(photos)
+                totals["at_photo_parser_limit"] += len(photos) >= 20
+                print("likely_sale", iid, rec["brand"], "estimated_hours_last_seen_to_first_miss",
+                      round(lower, 2), round(upper, 2), "photo_count", len(photos),
+                      "photos", json.dumps(photos), flush=True)
             if state in ("likely_sold", "deleted"):
                 closed.add(iid)
                 del active[iid]
             elif state in ("live", "reserved"):
                 rec["misses"] = 0
+            if state == "error" and totals["error"] >= 3:
+                raise SystemExit(f"Verification transport errors, stopping: {dict(totals)}")
+        totals["complete_sweeps"] += 1
         elapsed = time.monotonic() - start
         cutoff = tracker.id_at(time.time() - 3 * DAY, points)
         print("sweep", dict(stats), "observed_estimated_72h",
@@ -196,6 +256,9 @@ def main():
               "new_candidates_72h", len(fresh), "eligible_including_grace", len(queue), "cumulative", dict(totals),
               "seconds", round(elapsed, 2), "deadline_missed", elapsed > INTERVAL, flush=True)
         time.sleep(max(0, min(INTERVAL - elapsed, deadline - time.monotonic())))
+
+
+    print("final_summary", json.dumps(dict(totals), sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":

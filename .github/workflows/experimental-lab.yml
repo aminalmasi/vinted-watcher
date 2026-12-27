@@ -1,0 +1,48 @@
+name: Experimental Lab
+on:
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: 'Diagnostic to run'
+        type: choice
+        options:
+          - pagination
+          - inventory
+          - oracle_speed
+        default: pagination
+      catalog_url:
+        description: 'Public Vinted IT catalog URL'
+        type: string
+        default: 'https://www.vinted.it/catalog?catalog[]=16&brand_ids[]=86972&brand_ids[]=3573&brand_ids[]=1745&brand_ids[]=639289&brand_ids[]=4269&brand_ids[]=671&brand_ids[]=9137093&brand_ids[]=567&brand_ids[]=38923&brand_ids[]=5928803&brand_ids[]=481&brand_ids[]=377&brand_ids[]=83122&brand_ids[]=4785&order=newest_first'
+permissions:
+  contents: read
+concurrency:
+  group: experimental-lab
+  cancel-in-progress: false
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feature/proxyrack-oracle
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet -r requirements.txt beautifulsoup4
+      - name: Run selected diagnostic
+        env:
+          TEST_MODE: ${{ inputs.test_mode }}
+          COMBINED_CATALOG_URL: ${{ inputs.catalog_url }}
+          PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
+          PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
+          PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
+        run: |
+          case "$TEST_MODE" in
+            pagination) PAGINATION_ONLY=1 python -m vintedwatch.combined_inventory ;;
+            inventory) PAGINATION_ONLY=0 python -m vintedwatch.combined_inventory ;;
+            oracle_speed) python -m vintedwatch.benchmark ;;
+            *) exit 2 ;;
+          esac

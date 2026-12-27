@@ -1,4 +1,5 @@
-"""Two-hour Oracle-only experiment. All state local to the job."""
+"""Bounded Oracle-only experiment with portable listing checkpoints."""
+import os
 import json
 import re
 import time
@@ -127,6 +128,40 @@ def gap_metrics(values,end):
     return dict(polls=len(values),max_gap=max(gaps),over_23m=sum(g>1380 for g in gaps))
 
 
+def checkpoint(book,base):
+    tmp=Path('sale-state.tmp')
+    tmp.write_text(json.dumps(dict(base=base,items=book.items,closed=sorted(book.closed))))
+    tmp.replace('sale-state.json')
+
+
+def restore(base):
+    book=Book()
+    path=Path('sale-state.json')
+    if not path.exists():
+        return book
+    data=json.loads(path.read_text())
+    shift=data['base']-base
+    book.closed.update(data['closed'])
+    for key,v in data['items'].items():
+        i=int(key)
+        if v['unit']:
+            v['unit']=tuple(v['unit'])
+        for field in ('last','checked','first_miss'):
+            if field in v:
+                v[field]+=shift
+        if v.get('queued'):
+            book.pending.append((i,v['last']))
+            book.candidates.add(i)
+        book.items[i]=v
+    return book
+
+
+def cooldown(rec,streak):
+    if rec.get('api_http')==429:
+        return max(rec.get('retry_after',0),min(300,30*2**min(4,streak)))
+    return 30 if rec['kind'] in RETRY and rec['kind']!='no_cards' else 0
+
+
 def main():
     keys=workers()[:3]
     brands=json.loads(Path(tracker.SHOE_BRANDS).read_text())
@@ -139,9 +174,16 @@ def main():
     base=time.time()
     start=time.monotonic()
     elapsed=lambda:time.monotonic()-start
-    print('sale_trial_v1',len(keys),'workers',len(units),'bands','clock_age_hours',round((base-pts[-1][0])/3600,1),flush=True)
+    print('sale_trial_v2',len(keys),'workers',len(units),'bands','clock_age_hours',round((base-pts[-1][0])/3600,1),flush=True)
     stats,states=Counter(),Counter()
-    book=Book()
+    book=restore(base)
+    short=os.getenv('SALE_TRIAL')=='45m'
+    window,limit=(2700,810) if short else (WINDOW,LIMIT)
+    deadline=window-20
+    if short:
+        os.environ['SALE_END_MONOTONIC']=str(start+window-10)
+    ready=[0]*3
+    streak=[0]*3
     fast,full,retry=deque(),deque(),deque()
     active={}
     jobs={}
@@ -152,9 +194,10 @@ def main():
     tick=next_full=issued=failures=0
     stop=False
     def report():
+        checkpoint(book,base)
         end=elapsed()
         gaps=[gap_metrics(covered[u],end) for u in units]
-        data=dict(seconds=round(end,1),requests=issued,stopped=stop,stats=dict(stats),
+        data=dict(target_sweeps=2 if short else None,retries_pending=len(retry),seconds=round(end,1),requests=issued,stopped=stop,stats=dict(stats),
                   bands=len(units),ever_covered=sum(g['polls']>0 for g in gaps),
                   bands_covered_twice=sum(g['polls']>=2 for g in gaps),
                   bands_gap_over_23m=sum(g['over_23m']>0 for g in gaps),
@@ -175,21 +218,29 @@ def main():
         issued+=1
 
     with ThreadPoolExecutor(3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
-        while jobs or (not stop and issued<LIMIT and elapsed()<WINDOW-55):
+        while jobs or (not stop and issued<limit and elapsed()<deadline):
             now=elapsed()
-            if now>=tick:
+            if now<deadline and now>=tick:
                 fast.extend((('all',r,None,None),1) for r in tracker.ROOTS)
                 tick+=FAST
-            if now>=next_full and not full and not active:
+            if now<deadline and now>=next_full and not full and not active and (not short or stats['sweeps_started']<2):
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1
                 next_full=now+SWEEP
-            while idle and not stop and issued<LIMIT and elapsed()<WINDOW-55:
-                if fast:
+            while idle and not stop and issued<limit and elapsed()<deadline:
+                idle.sort(key=lambda w:ready[w],reverse=True)
+                if ready[idle[-1]]>elapsed():
+                    break
+                due=next((x for x in retry if x[0]<=elapsed() and (x[1] is None or x[1] in idle)),None)
+                if due:
+                    retry.remove(due)
+                    w=idle.pop() if due[1] is None else due[1]
+                    if due[1] is not None:
+                        idle.remove(w)
+                    push(w,*due[2:])
+                elif fast:
                     u,page=fast.popleft()
                     push(idle.pop(), 'fast',u,page,0)
-                elif retry:
-                    push(idle.pop(),*retry.popleft())
                 elif book.pending and not any(args[1]=='verify' for args in jobs.values()):
                     iid,last=book.pending.popleft()
                     v=book.items.get(iid)
@@ -206,7 +257,7 @@ def main():
                 else:
                     break
             if not jobs:
-                if not stop and issued<LIMIT and elapsed()<WINDOW-55:
+                if not stop and issued<limit and elapsed()<deadline:
                     time.sleep(1)
                 continue
             done,_=wait(jobs,timeout=1,return_when=FIRST_COMPLETED)
@@ -215,20 +266,31 @@ def main():
                 idle.append(worker)
                 rec,rows=future.result()
                 now=elapsed()
+                limited=rec.get('api_http')==429
+                pause=cooldown(rec,streak[worker])
+                streak[worker]=streak[worker]+1 if limited else 0
+                ready[worker]=now+pause
+                if pause:
+                    rec['cooldown_seconds']=pause
+                    stats['cooldowns']+=1
+                if limited:
+                    stats['api_429']+=1
+                    rec['stop']=False
                 stop |= rec.get('stop',False)
                 stats[lane+'_requests']+=1
                 stats[rec['kind']]+=1
                 rec.update(lane=lane,root=u[1],low=u[2],high=u[3],sent=round(sent,2),attempt=attempt)
-                transient=rec['kind'] in RETRY or rec.get('target_http') in (500,502,503,504)
-                failures=failures+1 if transient else 0
+                incomplete=lane!='verify' and (rec.get('partial_parse') or len(rows)>96)
+                transient=limited or incomplete or rec['kind'] in RETRY or rec.get('target_http') in (500,502,503,504)
+                failures=failures+1 if transient and not pause and not incomplete else 0
                 stop |= failures>=6
-                if transient and not stop and not attempt:
+                if transient and not stop and attempt<(2 if limited else 1):
                     print(json.dumps(rec),file=log,flush=True)
-                    retry.append((lane,u,page,1,record))
+                    retry.append((now+pause,worker if limited or pause else None,lane,u,page,attempt+1,record))
                     stats['retry_queued']+=1
                     continue
                 if attempt:
-                    stats['retry_failed' if transient else 'retry_completed']+=1
+                    stats['retry_failed' if transient or rec['kind'] not in ('parsed','detail') else 'retry_completed']+=1
                 floor=tracker.id_at(base+now-72*3600,pts)
                 grace=tracker.id_at(base+now-84*3600,pts)
                 if lane=='verify':
@@ -297,11 +359,14 @@ def main():
                                 stats['sweeps_finished']+=1
                                 report()
                 print(json.dumps(rec),file=log,flush=True)
-                if sum(stats[k+'_requests'] for k in ('fast','full','verify'))%50==0:
+                if sum(stats[k+'_requests'] for k in ('fast','full','verify'))%25==0:
                     report()
     report()
+    if short and stats['sweeps_finished']<2:
+        raise SystemExit('Incomplete: fewer than two sweeps finished')
     if stop or not stats['boundary']:
         raise SystemExit('Trial stopped or no reliable boundaries')
 
 if __name__=='__main__':
     main()
+

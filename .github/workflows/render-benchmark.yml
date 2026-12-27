@@ -22,13 +22,17 @@ jobs:
           python-version: '3.12'
       - run: pip install --quiet -r requirements.txt beautifulsoup4
       - run: python test_render_probe.py
-      - name: Rendered catalog discovery only
+      - run: python test_adaptive_probe.py
+      - name: Adaptive rendered catalog validation
         timeout-minutes: 15
         env:
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
           PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
-        run: python -m vintedwatch.render_probe
+          PROXYRACK_KEY_4: ${{ secrets.PROXYRACK_KEY_4 }}
+          PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
+          PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
+        run: python -m vintedwatch.adaptive_probe
       - uses: actions/upload-artifact@v4
         if: always()
         with:

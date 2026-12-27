@@ -23,3 +23,18 @@ def test_render():
             assert (len(rows)==3 if status==200 else rec['stop'])
 if __name__=='__main__':
     test_render()
+
+def test_audit():
+    from vintedwatch.render_probe import detail, audit_promotions
+    url='https://www.vinted.it/items/12345678-boot'
+    html=f'<div data-testid="product-item-id-12345678"><a href="{url}" title="Boot, brand: Prada, condition: Good, size: 37, 45.00 €"></a><span>Promoted</span></div>'
+    rows=parse(html)
+    assert audit_promotions(html,rows)['visible_label']==1
+    ref='<h1>Boot</h1><a href="/brand/3573">Prada</a><span itemprop="size">38</span><meta itemprop="price" content="45.00">'
+    result=detail(ref,rows[12345678],url)
+    assert result['size']=='mismatch' and result['price']=='match' and result['brand']=='match'
+    assert result['thumbnail']=='missing'
+    assert detail(ref,rows[12345678],url.replace('12345678','12345679'))=={'id':'mismatch'}
+
+if __name__=='__main__':
+    test_audit()

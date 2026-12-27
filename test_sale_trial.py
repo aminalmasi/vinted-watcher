@@ -1,0 +1,56 @@
+import os,json,tempfile,contextlib,io
+from unittest.mock import patch
+from vintedwatch import sale_trial as s
+
+def test_verdict():
+    url='https://www.vinted.it/items/12345678-boot'
+    for label,result in [('Sold!','likely_sold'),('Venduto','likely_sold'),('Buy now','live'),('Prenotato','reserved'),('','unknown')]:
+        assert s.verdict(f'<span role="status">{label}</span>',url,12345678)[0]==result
+    assert s.verdict('<button>Sold</button>',url,99999999)[0]=='identity_unknown'
+    assert s.verdict('<button>Sold</button><button>Buy now</button>',url,12345678)[0]=='conflict'
+    assert s.verdict('<p>Sold</p>',url,12345678)[0]=='unknown'
+
+def test_book():
+    b=s.Book()
+    b.see({'id':100},1,1)
+    b.finish(1,2,3,True,set(),90)
+    b.finish(1,4,5,False,set(),90)
+    assert not b.pending
+    b.finish(1,6,7,True,set(),90)
+    assert list(b.pending)==[(100,1)]
+    b.see({'id':100},1,8)
+    assert b.items[100]['miss']==0 and 100 in b.returned
+    b.see({'id':100,'promoted':True},1,9)
+    b.finish(1,10,11,True,set(),90)
+    assert b.items[100]['miss']==0
+    assert s.gap_metrics([10,1400],1500)['over_23m']==1
+
+def test_trial():
+    n=[0]
+    clock=[0]
+    def elapsed():
+        clock[0]+=0.01
+        return clock[0]
+    def fake(worker,key,task,root,lo,hi):
+        name,data,page=task
+        r=dict(worker=worker,page=page,kind='parsed')
+        if not page:
+            assert data['verify_sale']
+            return dict(r,kind='detail',verdict='likely_sold',photo_urls=[]),{}
+        ids=[11,12,13,14]
+        if name!='all':
+            n[0]+=1
+            if n[0]==1:
+                return dict(r,kind='ReadTimeout'),{}
+            if n[0]==2:
+                ids.append(101)
+        return r,{i:dict(id=i,brand='Gucci',promoted=False,price=25,url='https://www.vinted.it/items/12345678-item') for i in ids}
+    with tempfile.TemporaryDirectory() as d,contextlib.chdir(d),patch.object(s,'workers',return_value=['1','2','3']),patch.object(s,'fetch',fake),patch.object(s.tracker,'shoe_units',return_value=[('Gucci','16',0,None)]),patch.object(s.tracker,'id_at',return_value=90),patch.object(s.tracker,'time_of',return_value=s.time.time()-3600),patch.object(s.time,'monotonic',elapsed),patch.object(s.time,'sleep',side_effect=lambda n:clock.__setitem__(0,clock[0]+n)),contextlib.redirect_stdout(io.StringIO()):
+        s.main()
+        report=json.load(open('sale-summary.json'))
+        assert report['states']=={'likely_sold':1} and report['stats']['retry_completed']==1,report
+        assert report['stats']['sold_last_seen_after_23m']==1
+if __name__=='__main__':
+    test_verdict()
+    test_book()
+    test_trial()

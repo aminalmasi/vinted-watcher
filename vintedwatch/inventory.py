@@ -1,5 +1,6 @@
 """One-hour, in-memory Oracle experiment. Never save production state."""
 import json
+from ipaddress import ip_address
 import os
 import re
 from queue import Empty, SimpleQueue
@@ -22,6 +23,45 @@ DAY = 86400
 REFUSED = {401, 403, 407, 429}
 
 
+def catalog_page(key, url, stats, stop):
+    status, _, html = fetch(key, url)
+    stats["requests"] += 1
+    stats[f"http_{status}" if isinstance(status, int) else f"transport_{status}"] += 1
+    if status in REFUSED:
+        stop.set()
+        stats["refused"] += 1
+    if status != 200:
+        return [], []
+    if not html or not html.strip():
+        stats["empty_body"] += 1
+        return [], []
+    try:
+        items = cards(html)
+        organic = sorted({c["id"] for c in items if not c["promoted"] and c["url"]})
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        stats["parser_exception"] += 1
+        return [], []
+    if not items:
+        if re.search(r"nessun risultato|no results found|no items found", html, re.I):
+            stats["empty_catalog_marker"] += 1
+        elif "productItem" in html or "/items/" in html:
+            stats["unparsed_listing_markers"] += 1
+        else:
+            stats["unrecognized_body"] += 1
+    elif not organic:
+        stats["no_organic_cards"] += 1
+    else:
+        stats["parsed_pages"] += 1
+    return items, organic
+
+
+def probe(key, stop):
+    stats = Counter()
+    url = BASE + "/catalog?catalog[]=16&brand_ids[]=567&order=newest_first&page=1"
+    _, ids = catalog_page(key, url, stats, stop)
+    return dict(stats, organic=len(ids))
+
+
 def scan(key, units, brands, floor, stop, deadline):
     rows, spans, stats = {}, defaultdict(list), Counter()
     for brand, root, lo, hi in units:
@@ -35,20 +75,8 @@ def scan(key, units, brands, floor, stop, deadline):
                 return rows, spans, stats
             url = requests.Request("GET", BASE + "/catalog",
                                    params=params + [("page", page)]).prepare().url
-            status, _, html = fetch(key, url)
-            stats["requests"] += 1
-            if status in REFUSED:
-                stop.set()
-                stats["refused"] += 1
-                return rows, spans, stats
-            try:
-                items = cards(html) if html else []
-                organic = sorted({c["id"] for c in items if not c["promoted"] and c["url"]})
-            except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-                items, organic = [], []
-            # Keep positive sightings even when coverage cannot be trusted.
+            items, organic = catalog_page(key, url, stats, stop)
             if not organic:
-                stats["empty_or_failed"] += 1
                 for c in items:
                     if isinstance(c, dict) and isinstance(c.get("id"), int):
                         rows.setdefault(c["id"], None)
@@ -128,16 +156,28 @@ def main():
     if not 0 <= budget <= 60:
         raise SystemExit("Residential limit must be 0..60 per run")
     proxy = os.getenv("PROXY_URL") if budget else None
-    if not all(keys) or len(set(keys)) != 3 or (budget and not (proxy or "").strip()):
-        raise SystemExit("Require three distinct Oracle keys and PROXY_URL for paid checks")
+    if not all(keys) or len(set(keys)) != 3:
+        raise SystemExit("Require three distinct Oracle keys")
     print("residential_limit_per_run", budget, flush=True)
+
+    disabled = Event()
+
+    def disable(reason):
+        if not disabled.is_set():
+            disabled.set()
+            totals["verification_disabled"] = 1
+            print("residential_disabled", reason, "discovery_continues", flush=True)
 
     class VerificationSession(requests.Session):
         def get(self, url, **kwargs):
-            if totals["residential_attempts"] >= budget or time.monotonic() >= deadline:
+            if disabled.is_set() or totals["residential_attempts"] >= budget or time.monotonic() >= deadline:
                 raise requests.RequestException("Verification window closed")
             totals["residential_attempts"] += 1
-            response = super().get(url, allow_redirects=False, **kwargs)
+            try:
+                response = super().get(url, allow_redirects=False, **kwargs)
+            except (requests.RequestException, ValueError, OSError) as exc:
+                disable(type(exc).__name__)
+                raise requests.RequestException("Residential request failed") from None
             if response.status_code == 200:
                 body = response.text.replace(chr(92) + '"', '"')
                 identity = re.search(r'"item_id"\s*:\s*"?(\d+)', body)
@@ -156,8 +196,9 @@ def main():
             _ = response.content
         finally:
             totals["proxy_body_bytes"] += response.raw.tell() or 0
-        if response.status_code in REFUSED:
-            raise SystemExit(f"Verification refused HTTP {response.status_code}")
+        totals[f"residential_http_{response.status_code}"] += 1
+        if response.status_code not in (200, 404, 410):
+            disable(f"HTTP_{response.status_code}")
         return response
 
     session.hooks["response"].append(measure)
@@ -173,6 +214,26 @@ def main():
     stop = Event()
     deadline = time.monotonic() + 3600
     print("bands", len(units), "clock_latest", points[-1], flush=True)
+    with ThreadPoolExecutor(3) as pool:
+        probes = [pool.submit(probe, key, stop) for key in keys]
+        for index, job in enumerate(probes, 1):
+            print("oracle_probe", index, job.result(), flush=True)
+    if stop.is_set():
+        raise SystemExit("Oracle probe refused, discovery stopped")
+    if budget:
+        if not (proxy or "").strip():
+            disable("missing_proxy")
+        else:
+            # One independent transport test, included in the 60-request cap.
+            try:
+                response = session.get("https://api.ipify.org", timeout=(10, 15))
+                if response.status_code != 200:
+                    disable(f"probe_http_{response.status_code}")
+                else:
+                    ip_address(response.text.strip())
+                    print("residential_connectivity_ok", flush=True)
+            except (requests.RequestException, ValueError):
+                disable("probe_failed")
     while time.monotonic() < deadline:
         start = time.monotonic()
         start_wall = time.time()
@@ -184,8 +245,9 @@ def main():
         with ThreadPoolExecutor(3) as pool:
             jobs = [pool.submit(scan, key, remaining(work), brands, floor, stop, deadline)
                     for key in keys]
-            for job in jobs:
+            for index, job in enumerate(jobs, 1):
                 found, covered, counts = job.result()
+                print("oracle_worker", index, dict(counts), flush=True)
                 stats.update(counts)
                 for brand, ranges in covered.items():
                     spans[brand].extend(ranges)
@@ -195,10 +257,17 @@ def main():
         if not stop.is_set() and time.monotonic() >= deadline:
             print("excluded_deadline_sweep", dict(stats), flush=True)
             break
-        if stop.is_set() or not rows:
+        if stop.is_set():
             raise SystemExit(f"Discovery stopped {dict(stats)}")
         returned.update(candidates.intersection(rows))
         now = time.time()
+        healthy = 5 * stats["boundary"] >= 4 * len(units)
+        print("coverage_pct", round(100 * stats["boundary"] / len(units), 2),
+              "coverage_gate", healthy, flush=True)
+        if not healthy:
+            totals["low_coverage_sweeps"] += 1
+            # Keep positive sightings, reset consecutive misses across coverage gaps.
+            spans.clear()
         queue = reconcile(active, closed, rows, spans, floor)
         for iid in rows.keys() & active.keys():
             active[iid]["last_seen"] = start_wall
@@ -213,13 +282,19 @@ def main():
         totals["first_misses"] += sum(r["misses"] == 1 for r in active.values())
         for iid in sorted(fresh - attempted)[:budget - len(attempted)]:
 
-            if time.monotonic() >= deadline:
+            if not healthy or disabled.is_set() or time.monotonic() >= deadline:
                 break
             attempted.add(iid)
             session.matches = session.in_stock = False
             rec = active[iid]
             rec["checked"] = time.time()
-            state, detail = tracker.check_state(session, iid, rec["slug"])
+            try:
+                state, detail = tracker.check_state(session, iid, rec["slug"])
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                disable("verification_parse_error")
+                break
+            if state == "error" or state.startswith("http_"):
+                disable(state)
             if state in ("sold", "live", "reserved") and not session.matches:
                 state = "identity_unverified"
             if state == "sold" and (session.in_stock or detail.get("reserved") is not False
@@ -246,8 +321,10 @@ def main():
                 del active[iid]
             elif state in ("live", "reserved"):
                 rec["misses"] = 0
-            if state == "error" and totals["error"] >= 3:
-                raise SystemExit(f"Verification transport errors, stopping: {dict(totals)}")
+            if state in ("unknown", "identity_unverified", "gone"):
+                totals["inconclusive_checks"] += 1
+                if totals["inconclusive_checks"] >= 3:
+                    disable("three_inconclusive_checks")
         totals["complete_sweeps"] += 1
         elapsed = time.monotonic() - start
         cutoff = tracker.id_at(time.time() - 3 * DAY, points)

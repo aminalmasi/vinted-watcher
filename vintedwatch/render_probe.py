@@ -1,5 +1,6 @@
-"""Read-only rendered shoe benchmark. No production state or item checks."""
+"""Read-only rendered shoe benchmark. No production writes or residential checks."""
 import json
+import unicodedata
 import os
 import re
 import time
@@ -93,23 +94,49 @@ def detail(html, row, resolved):
     url = get('meta[property="og:url"]') or resolved
     if listing_id(url) != row['id'] or listing_id(resolved) != row['id']:
         return {'id':'mismatch'}
+    # Limit text fallback to the listing sidebar, before recommendations.
+    area = soup.select_one('[data-testid="item-details"], [data-testid="item-sidebar"], aside')
+    labels = {"brand":("brand","marca","marchio"), "size":("size","taglia"),
+              "condition":("condition","condizioni","stato")}
+    def labelled(key):
+        for node in (area or soup).find_all(string=True):
+            if node.strip().casefold().rstrip(':') not in labels[key]:
+                continue
+            parent = node.parent
+            for _ in range(3):
+                if parent is None:
+                    break
+                values = list(parent.stripped_strings)
+                if 2 <= len(values) <= 5 and values[0] == node.strip():
+                    return values[1]
+                parent = parent.parent
+        return None
     title = get('h1') or get('meta[property="og:title"]')
     amount = get('[itemprop="price"], meta[property="product:price:amount"]')
     if amount and re.fullmatch(r'\d+([.,]\d{1,2})?', amount):
         cost = float(amount.replace(',', '.'))
     else:
         cost = price(amount or get('[data-testid="item-price"], [data-testid="item-price-text"]') or '')
+    if cost is None:
+        raw = get('meta[property="og:price:amount"]') or get('[data-testid="item-price-container"]')
+        if raw:
+            cost = float(raw.replace(',', '.')) if re.fullmatch(r'\d+([.,]\d+)?',raw) else price(raw)
+        if cost is None and soup.find('h1'):
+            values = [str(x).strip() for x in soup.h1.find_all_next(string=True, limit=30)
+                      if x.parent.name not in ('script','style')]
+            cost = next((price(v) for v in values if '€' in v and price(v)), None)
     images = [el.get('src') or el.get('content') or '' for el in soup.select(
         'meta[property="og:image"], img[data-testid^="item-photo-"]')]
     def photo_key(u):
         path = urlsplit(u or '').path
         return path.split('/t/')[-1].split('/')[0] if '/t/' in path else None
     ref = dict(id=row['id'], title=title.removesuffix(' | Vinted') if title else None,
-               brand=get('[itemprop="brand"] [itemprop="name"], a[href*="/brand/"]') or get('[itemprop="name"]'),
-               size=get('[itemprop="size"]'), condition=condition(get('[itemprop="status"]')),
+               brand=labelled('brand') or get('[itemprop="brand"] [itemprop="name"]') or get('a[href^="/brand/"]'),
+               size=get('[itemprop="size"]') or labelled('size'),
+               condition=condition(get('[itemprop="status"]') or labelled('condition')),
                price=cost, thumbnail=photo_key(next((x for x in images if photo_key(x)),'')))
     def norm(v):
-        return ' '.join(str(v).casefold().split())
+        return ' '.join(''.join(c for c in unicodedata.normalize('NFKD',str(v).casefold()) if not unicodedata.combining(c)).split())
     result = {}
     for k,v in ref.items():
         candidate = row[k]
@@ -143,16 +170,28 @@ def audit_promotions(html, rows):
     return dict(counts)
 
 
-def fetch(worker,key,task):
+# https://help.proxyrack.com/en/articles/17692447-scrapingapi-browser-instructions
+def render_options(detail_page):
+    selector = ('[itemprop="size"], [itemprop="status"], [data-testid="item-price"], a[href^="/brand/"]'
+                if detail_page else 'a[href*="/items/"][title], a[href*="/items/"][aria-label], [data-testid$="--overlay-link"]')
+    return {"instructions":[{"type":"wait_for_selector", "selector":{"css":selector},
+                             "state":"visible","timeout":8,"may_fail":True},
+                            {"type":"wait","seconds":1}]}
+
+
+def fetch(worker,key,task,root="16",lo=None,hi=None):
     name, ids, page = task
-    url = ids['url'] if page==0 else requests.Request('GET',BASE+'/catalog',params={'catalog[]':16,'order':'newest_first',
-                           'brand_ids[]':ids,'page':page}).prepare().url
+    url = ids['url'] if page==0 else requests.Request('GET',BASE+'/catalog',params={'catalog[]':root,'order':'newest_first',
+                           'brand_ids[]':ids,'page':page,**dict(tracker.price_params(lo,hi))}).prepare().url
     rec = dict(worker=worker,brand=name,page=page)
     start = time.monotonic()
     try:
         r = requests.post(BETA,params={'api_key':key},json={'url':url,'device_type':'desktop',
-                          'premium':True,'render':{}},timeout=(6,40),allow_redirects=False)
+                          'premium':True,'render':render_options(page==0)},timeout=(6,40),allow_redirects=False)
         rec['api_http'] = r.status_code
+        if r.status_code == 400:
+            rec['bad_instruction'] = [k for k in ('selector','instructions','timeout','state','may_fail','render')
+                                      if k in r.text.lower()]
         if r.status_code != 200:
             rec.update(kind='api_error',stop=True)
             return rec, {}
@@ -166,11 +205,16 @@ def fetch(worker,key,task):
             rec.update(kind='target_error')
             return rec, {}
         doc = r.json()
+        steps = (doc.get('render') or {}).get('steps') or []
+        rec['wait_status'] = ('unreported' if not steps else 'failed' if steps[0].get('error') or steps[0].get('success') is False else 'completed')
         html = doc['body']
         if page==0:
             rec.update(kind='detail',checks=detail(html,ids,doc['resolved_url']))
             return rec, {}
         rows = parse(html) if diag.get('same_path') else {}
+        rec['body_present'] = '<body' in html.lower()
+        rec['listing_links'] = len(set(re.findall(r'/items/(\d{6,14})', html)))
+        rec['partial_parse'] = len(rows) < rec['listing_links']
         if not rows:
             rec['empty'] = {k:diag.get(k) for k in ('kind','same_path','structure','xhr_status_counts',
                 'body_text_chars_in_sample','script_markers','product_markers','fingerprint')}

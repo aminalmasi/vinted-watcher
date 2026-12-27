@@ -1,1 +1,1 @@
-Rendered catalog benchmark 002 | independent workers and detail validation
+Adaptive rendered benchmark 003 | selector waits, 3/6/15 schedule, 270 calls maximum

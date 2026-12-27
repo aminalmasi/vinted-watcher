@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Do not send Telegram messages'
+        description: 'Run only Oracle diagnostics (no residential requests)'
         type: boolean
         default: false
       force:
@@ -39,7 +39,25 @@ jobs:
           python-version: '3.12'
       - run: pip install --quiet -r requirements.txt beautifulsoup4
 
+      - name: Compare Oracle responses
+        if: inputs.dry_run
+        timeout-minutes: 5
+        env:
+          PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
+          PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
+          PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
+        run: python -m vintedwatch.oracle_diagnostic
+
+      - name: Save sanitized Oracle samples
+        if: always() && inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-diagnostic
+          path: oracle-diagnostic.jsonl
+          retention-days: 3
+
       - name: Thirteen-brand inventory assessment
+        if: inputs.dry_run != true
         env:
           PROXY_URL: ${{ secrets.PROXY_URL }}
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}

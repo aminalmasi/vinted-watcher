@@ -12,7 +12,7 @@ jobs:
   benchmark:
     if: github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,8 +23,9 @@ jobs:
       - run: pip install --quiet -r requirements.txt beautifulsoup4
       - run: python test_render_probe.py
       - run: python test_adaptive_probe.py
-      - name: Adaptive rendered catalog validation
-        timeout-minutes: 15
+      - run: python test_sale_trial.py
+      - name: Bounded Oracle discovery and sale trial
+        timeout-minutes: 123
         env:
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
@@ -32,7 +33,13 @@ jobs:
           PROXYRACK_KEY_4: ${{ secrets.PROXYRACK_KEY_4 }}
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
-        run: python -m vintedwatch.adaptive_probe
+        run: |
+          if grep -qx 'sales-2h-3' experiments/render-request.txt; then
+            unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
+            timeout 122m python -u -m vintedwatch.sale_trial
+          else
+            timeout 15m python -u -m vintedwatch.adaptive_probe
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -40,4 +47,7 @@ jobs:
           path: |
             render-report.jsonl
             render-summary.json
+            sale-summary.json
+            sale-events.jsonl
+            sale-pages.jsonl
           retention-days: 3

@@ -1,104 +1,170 @@
-"""Read-only inventory experiment; uncertain coverage is never a sale."""
+"""Five-hour, in-memory Oracle experiment. Never save production state."""
+import json
 import os
+import sys
 import time
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from collections import Counter
+from pathlib import Path
+from threading import Event
+
 import requests
-from .benchmark import fetch, age_band, BASE
-from .html_adapter import parse_catalog, parse_detail
+from .benchmark import BASE, fetch
 
-BRANDS = ("Prada", "Miu Miu", "Maison Margiela", "Christian Louboutin",
-          "Ferragamo", "Gucci", "Golden Goose", "Valentino", "Bottega Veneta",
-          "Dior", "Chanel", "Saint Laurent", "Hermès")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import vinted_track as tracker
+from vinted_steals import cards
+
 INTERVAL = 180
-MAX_PAGES = 20
+DAY = 86400
+REFUSED = {401, 403, 407, 429}
 
-def scan(key, brand):
-    rows = {}
-    counts = Counter()
-    duplicates = 0
-    boundary = False
-    for page in range(1, MAX_PAGES + 1):
-        url = requests.Request("GET", BASE + "/catalog", params={
-            "search_text": brand + " shoes", "order": "newest_first",
-            "per_page": 96, "page": page}).prepare().url
-        status, _, html = fetch(key, url)
-        if status in (401, 403, 429):
-            return brand, rows, False, True
-        if html is None:
-            break
-        try:
-            items = parse_catalog(html)
-        except ValueError:
-            break
-        duplicates += sum(item["id"] in rows for item in items)
-        for item in items:
-            rows[item["id"]] = item
-        # Boundary sampling is an estimate, not proof of chronological order.
-        bands = []
-        for item in items[-3:]:
-            status, _, detail = fetch(key, item["url"])
-            if status in (401, 403, 429):
-                return brand, rows, False, True
-            band = "unknown"
-            if detail:
-                try:
-                    now = datetime.now(timezone.utc)
-                    d = parse_detail(detail, item["id"], now)
-                    band = age_band(d["estimated_upload_ts"], d["upload_time_precision"], now)
-                except ValueError:
-                    pass
-            bands.append(band)
-            counts[band] += 1
-        print("page", brand, page, "items", len(items), "tail_age", bands, flush=True)
-        if bands and all(b == "older" for b in bands):
-            boundary = True
-            break
-        if len(items) < 96:
-            break
-    print("inventory", brand, "unique_slots", len(rows), "pages", page,
-          "duplicates", duplicates, "sample_ages", dict(counts),
-          "estimated_boundary", boundary, "exact_72h_count_unverified", flush=True)
-    return brand, rows, boundary and not duplicates, False
 
-def group(key, brands):
-    results = []
-    for brand in brands:
-        result = scan(key, brand)
-        results.append(result)
-        if result[3]:
-            break
-    return results
+def scan(key, units, brands, floor, stop, deadline):
+    rows, spans, stats = {}, defaultdict(list), Counter()
+    for brand, root, lo, hi in units:
+        params = [("catalog[]", root), ("order", "newest_first")]
+        params += [("brand_ids[]", b) for b in brands[brand]]
+        params += tracker.price_params(lo, hi)
+        previous = None
+        for page in range(1, 11):
+            if stop.is_set() or time.monotonic() >= deadline:
+                return rows, spans, stats
+            url = requests.Request("GET", BASE + "/catalog",
+                                   params=params + [("page", page)]).prepare().url
+            status, _, html = fetch(key, url)
+            stats["requests"] += 1
+            if status in REFUSED:
+                stop.set()
+                stats["refused"] += 1
+                return rows, spans, stats
+            try:
+                items = cards(html) if html else []
+                organic = sorted({c["id"] for c in items if not c["promoted"] and c["url"]})
+            except (ValueError, KeyError, TypeError, IndexError):
+                organic = []
+            if not organic:
+                stats["empty_or_failed"] += 1
+                break
+            median = organic[len(organic)//2]
+            if previous is not None and median >= previous:
+                stats["stalled"] += 1
+                break
+            previous = median
+            for c in items:
+                iid = c["id"]
+                if iid < floor or not c["url"]:
+                    continue
+                if c["promoted"]:
+                    stats["promoted"] += 1
+                    rows.setdefault(iid, None)
+                    continue
+                rows[iid] = dict(brand=brand, root=root, price=c["price"],
+                                 slug=c["url"].split("?")[0].rstrip("/").split("/")[-1].partition("-")[2])
+            # A short page alone does not establish a complete feed.
+            if median <= floor or len(items) < 96 or page == 10:
+                spans[brand].append([root, lo, hi, median])
+                stats["boundary" if median <= floor else "partial"] += 1
+                break
+    return rows, spans, stats
+
+
+def reconcile(active, closed, rows, spans, floor):
+    for iid, rec in rows.items():
+        if iid in closed:
+            continue
+        if rec:
+            active[iid] = dict(rec, misses=0)
+        elif iid in active:
+            active[iid]["misses"] = 0
+    queue = []
+    for iid, rec in list(active.items()):
+        if iid < floor:
+            del active[iid]
+        elif iid not in rows:
+            if tracker.covered(rec, spans, iid):
+                rec["misses"] += 1
+                if rec["misses"] >= 2:
+                    queue.append(iid)
+            else:
+                rec["misses"] = 0
+    return sorted(queue, key=lambda i: active[i].get("checked", 0))
+
 
 def main():
-    keys = [os.environ["PROXYRACK_KEY_" + str(i)] for i in range(1, 4)]
-    if not all(keys) or len(set(keys)) != 3:
-        raise SystemExit("Three distinct oracle credentials required")
-    print("residential_proxy_configured", bool(os.getenv("PROXY_URL")),
-          "brand_filter_keyword_only", flush=True)
+    keys = [os.getenv(f"PROXYRACK_KEY_{i}") for i in range(1, 4)]
+    proxy = os.getenv("PROXY_URL")
+    if not all(keys) or len(set(keys)) != 3 or not proxy:
+        raise SystemExit("Require three distinct Oracle keys and PROXY_URL")
+    session = requests.Session()
+    session.trust_env = False
+    session.proxies.update(http=proxy, https=proxy)
+    totals = Counter()
+
+    def measure(response, **kwargs):
+        totals["proxy_body_bytes"] += len(response.content) and response.raw.tell()
+        if response.status_code in REFUSED:
+            raise SystemExit(f"Verification refused HTTP {response.status_code}")
+        return response
+
+    session.hooks["response"].append(measure)
+    brands = json.loads(Path(tracker.SHOE_BRANDS).read_text())
+    # Remaining IDs from the supplied filter, grouped until individually mapped.
+    brands["Miu Miu / Maison Margiela / Ferragamo"] = [1745, 639289, 9137093]
+    units = tracker.shoe_units(json.loads(Path(tracker.SHOE_BANDS).read_text()), list(brands))
+    points = tracker.clock_points(tracker.load_state())
+    if len(points) < 2:
+        raise SystemExit("Insufficient ID clock calibration")
+    active, closed = {}, set()
+    stop = Event()
     deadline = time.monotonic() + 5 * 3600
-    previous = {}
-    sweep = 0
+    print("bands", len(units), "clock_latest", points[-1], flush=True)
     while time.monotonic() < deadline:
         start = time.monotonic()
-        sweep += 1
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = [pool.submit(group, k, BRANDS[i::3]) for i, k in enumerate(keys)]
-            results = [r for f in futures for r in f.result()]
-        for brand, rows, estimated_complete, blocked in results:
-            old = previous.get(brand, set())
-            current = set(rows)
-            print("comparison", brand, "new", len(current-old), "absent", len(old-current),
-                  "estimated_boundary", estimated_complete, "sales_unverified", flush=True)
-            previous[brand] = current
+        floor = tracker.id_at(time.time() - 3.5 * DAY, points)
+        rows, spans, stats = {}, defaultdict(list), Counter()
+        with ThreadPoolExecutor(3) as pool:
+            jobs = [pool.submit(scan, key, units[i::3], brands, floor, stop, deadline)
+                    for i, key in enumerate(keys)]
+            for job in jobs:
+                found, covered, counts = job.result()
+                stats.update(counts)
+                for brand, ranges in covered.items():
+                    spans[brand].extend(ranges)
+                for iid, rec in found.items():
+                    if rec or iid not in rows:
+                        rows[iid] = rec
+        if stop.is_set() or not spans:
+            raise SystemExit(f"Discovery stopped {dict(stats)}")
+        queue = reconcile(active, closed, rows, spans, floor)
+        for iid in queue[:20]:
+            if time.monotonic() >= deadline:
+                break
+            rec = active[iid]
+            rec["checked"] = time.time()
+            state, detail = tracker.check_state(session, iid, rec["slug"])
+            if state == "sold" and detail.get("reserved") is not False:
+                state = "unknown"
+            totals[state] += 1
+            if state == "sold":
+                age = time.time() - tracker.time_of(iid, points)
+                within = 0 <= age <= 3 * DAY
+                totals["sold_estimated_72h"] += int(within)
+                print("sale", iid, rec["brand"], "estimated_hours_at_check", round(age/3600, 2),
+                      "photos", json.dumps(detail["extra"]["photos"]), flush=True)
+            if state in ("sold", "deleted"):
+                closed.add(iid)
+                del active[iid]
+            elif state in ("live", "reserved"):
+                rec["misses"] = 0
         elapsed = time.monotonic() - start
-        print("sweep", sweep, "seconds", round(elapsed, 2),
-              "deadline_missed", elapsed > INTERVAL, flush=True)
-        if any(r[3] for r in results):
-            return 1
-        time.sleep(max(0, min(INTERVAL-elapsed, deadline-time.monotonic())))
-    return 0
+        cutoff = tracker.id_at(time.time() - 3 * DAY, points)
+        print("sweep", dict(stats), "observed_estimated_72h",
+              sum(i >= cutoff and bool(r) for i, r in rows.items()),
+              "eligible", len(queue), "cumulative", dict(totals),
+              "seconds", round(elapsed, 2), "deadline_missed", elapsed > INTERVAL, flush=True)
+        time.sleep(max(0, min(INTERVAL - elapsed, deadline - time.monotonic())))
+
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

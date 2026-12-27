@@ -4,7 +4,7 @@ import os
 import re
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 from statistics import median
 from urllib.parse import urljoin, urlsplit
@@ -12,7 +12,8 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 from .oracle_diagnostic import BETA, BASE, inspect_beta, refused
-from .inventory import tracker
+from .inventory import tracker, cards
+from .html_adapter import val, condition, listing_id
 
 FIELDS = 'id title brand price size condition thumbnail promoted url'.split()
 LABEL = re.compile(r',\s*(brand|marca|marchio|condition|condizioni|stato|size|taglia):\s*', re.I)
@@ -69,7 +70,9 @@ def parse(html):
                     break
         badges = ' '.join(str(x.get('data-testid',''))+' '+str(x.get('aria-label',''))
                            for x in card.select('[data-testid],button') if x != link)
-        promo = True if PROMO.search(badges+' '+card.get_text(' ',strip=True)) else None
+        badge = bool(PROMO.search(badges))
+        visible = any(PROMO.fullmatch(t.strip()) for t in card.stripped_strings)
+        promo = True if badge or visible else None
         flag = card.get('data-promoted')
         if flag in ('true','false'):
             promo = flag == 'true'
@@ -77,15 +80,72 @@ def parse(html):
                    brand=value('description-title') or fields.get('brand') or fields.get('marca') or fields.get('marchio'),
                    size=fields.get('size') or fields.get('taglia') or (sub[0] if len(sub)>1 else None),
                    condition=fields.get('condition') or fields.get('condizioni') or fields.get('stato') or (sub[-1] if len(sub)>1 else None),
-                   price=price(value('price-text')) or price(label), thumbnail=src, promoted=promo)
+                   price=price(value('price-text')) or price(label), thumbnail=src, promoted=promo, badge=badge, visible=visible, explicit=flag in ("true","false"))
         if iid not in rows or sum(bool(v) for v in row.values()) > sum(bool(v) for v in rows[iid].values()):
             rows[iid] = row
     return rows
 
 
+def detail(html, row, resolved):
+    soup = BeautifulSoup(html, 'html.parser')
+    def get(selector):
+        return val(soup.select_one(selector))
+    url = get('meta[property="og:url"]') or resolved
+    if listing_id(url) != row['id'] or listing_id(resolved) != row['id']:
+        return {'id':'mismatch'}
+    title = get('h1') or get('meta[property="og:title"]')
+    amount = get('[itemprop="price"], meta[property="product:price:amount"]')
+    if amount and re.fullmatch(r'\d+([.,]\d{1,2})?', amount):
+        cost = float(amount.replace(',', '.'))
+    else:
+        cost = price(amount or get('[data-testid="item-price"], [data-testid="item-price-text"]') or '')
+    images = [el.get('src') or el.get('content') or '' for el in soup.select(
+        'meta[property="og:image"], img[data-testid^="item-photo-"]')]
+    def photo_key(u):
+        path = urlsplit(u or '').path
+        return path.split('/t/')[-1].split('/')[0] if '/t/' in path else None
+    ref = dict(id=row['id'], title=title.removesuffix(' | Vinted') if title else None,
+               brand=get('[itemprop="brand"] [itemprop="name"], a[href*="/brand/"]') or get('[itemprop="name"]'),
+               size=get('[itemprop="size"]'), condition=condition(get('[itemprop="status"]')),
+               price=cost, thumbnail=photo_key(next((x for x in images if photo_key(x)),'')))
+    def norm(v):
+        return ' '.join(str(v).casefold().split())
+    result = {}
+    for k,v in ref.items():
+        candidate = row[k]
+        if k=='condition':
+            candidate = condition(candidate)
+        if k=='thumbnail':
+            candidate = photo_key(candidate)
+        result[k] = ('missing' if v is None or candidate is None else
+                     'match' if norm(v)==norm(candidate) else 'mismatch')
+    return result
+
+
+def audit_promotions(html, rows):
+    counts = Counter()
+    try:
+        labels = {c['id']:c['promoted'] for c in cards(html)}
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError):
+        labels = {}
+    for iid,row in rows.items():
+        counts['badge' if row['badge'] else 'no_badge'] += 1
+        counts['visible_label'] += int(row['visible'])
+        counts['both'] += int(row['visible'] and row['badge'])
+        counts['unknown'] += int(row['promoted'] is None)
+        truth = labels.get(iid)
+        if truth is None and row['explicit']:
+            truth = row['promoted']
+        if truth is not None:
+            counts['reference'] += 1
+            counts[('true_' if truth == (row['badge'] or row['visible']) else 'false_')
+                   + ('positive' if row['badge'] or row['visible'] else 'negative')] += 1
+    return dict(counts)
+
+
 def fetch(worker,key,task):
     name, ids, page = task
-    url = requests.Request('GET',BASE+'/catalog',params={'catalog[]':16,'order':'newest_first',
+    url = ids['url'] if page==0 else requests.Request('GET',BASE+'/catalog',params={'catalog[]':16,'order':'newest_first',
                            'brand_ids[]':ids,'page':page}).prepare().url
     rec = dict(worker=worker,brand=name,page=page)
     start = time.monotonic()
@@ -99,10 +159,24 @@ def fetch(worker,key,task):
         diag = inspect_beta(r,url)
         rec.update(target_http=diag.get('target_http'), links=diag.get('distinct_listing_ids',0),
                    decoded_bytes=diag.get('decoded_bytes',0))
-        if refused(diag) or diag.get('envelope_error') or diag.get('target_http') != 200 or not diag.get('same_host') or not diag.get('same_path'):
+        if refused(diag) or diag.get('envelope_error') or not diag.get('same_host'):
             rec.update(kind=diag['kind'],stop=True)
             return rec, {}
-        rows = parse(r.json()['body'])
+        if diag.get('target_http') != 200:
+            rec.update(kind='target_error')
+            return rec, {}
+        doc = r.json()
+        html = doc['body']
+        if page==0:
+            rec.update(kind='detail',checks=detail(html,ids,doc['resolved_url']))
+            return rec, {}
+        rows = parse(html) if diag.get('same_path') else {}
+        if not rows:
+            rec['empty'] = {k:diag.get(k) for k in ('kind','same_path','structure','xhr_status_counts',
+                'body_text_chars_in_sample','script_markers','product_markers','fingerprint')}
+            rec['empty']['loading_marker'] = bool(re.search(r'aria-busy="true"|skeleton-loader|loading-spinner',html,re.I))
+        else:
+            rec['promo_audit'] = audit_promotions(html,rows)
         rec.update(kind='parsed' if rows else 'no_cards', count=len(rows),
                    fields={f:sum(v[f] is not None and v[f]!='' for v in rows.values()) for f in FIELDS},
                    promoted_detected=sum(v['promoted'] is True for v in rows.values()))
@@ -124,15 +198,29 @@ def main():
     start = time.monotonic()
     records, seen, fields, previous = [], set(), Counter(), {}
     stop = False
+    # Keep one request in flight per key. A slow worker no longer stalls its peers.
+    pending, samples, sampled = {}, [], set()
+    catalog_index = issued = 0
     with ThreadPoolExecutor(3) as pool, open('render-report.jsonl','w') as log:
-        while len(records)<270 and time.monotonic()-start<850 and not stop:
-            jobs = []
-            for i,key in enumerate(keys):
-                index = len(records)+i
-                task = tasks[index%len(tasks)]
-                jobs.append(pool.submit(fetch,i+1,key,task))
-            for job in jobs:
-                rec, rows = job.result()
+        def submit(i):
+            nonlocal issued, catalog_index
+            if issued>=270 or time.monotonic()-start>=845 or stop:
+                return
+            if samples:
+                task = samples.pop(0)
+            else:
+                task = tasks[catalog_index%len(tasks)]
+                catalog_index += 1
+            issued += 1
+            pending[pool.submit(fetch,i,keys[i-1],task)] = i
+        for i in range(1,4):
+            submit(i)
+        while pending:
+            done,_ = wait(pending,return_when=FIRST_COMPLETED)
+            idle=[]
+            for job in done:
+                idle.append(pending.pop(job))
+                rec,rows = job.result()
                 stop |= rec.get('stop',False)
                 name = (rec['brand'],rec['page'])
                 if rows:
@@ -141,18 +229,32 @@ def main():
                     if rec['page']==2 and (name[0],1) in previous:
                         rec['page1_overlap'] = len(previous[name[0],1].intersection(rows))
                     previous[name] = set(rows)
+                    if rec['brand'] not in sampled:
+                        sampled.add(rec['brand'])
+                        ordered = sorted(rows)
+                        samples.append((rec['brand'],rows[ordered[len(ordered)//2]],0))
                 seen.update(rows)
                 fields.update(rec.get('fields',{}))
                 records.append(rec)
                 print(json.dumps(rec),file=log,flush=True)
                 print('page',json.dumps(rec),flush=True)
-            if not any(r.get('count') for r in records[-3:]) and len(records)>=6 and not any(r.get('count') for r in records[-6:]):
+            recent = [r for r in records if r['page']][-6:]
+            if len(recent)==6 and not any(r.get('count') for r in recent):
                 stop=True
+            for i in idle:
+                submit(i)
     count = sum(r.get('count',0) for r in records)
     summary = dict(requests=len(records),unique=len(seen),cards=count,fields=dict(fields),
                    elapsed=round(time.monotonic()-start,1),stopped=stop,
                    median_seconds=median(r['seconds'] for r in records),
                    by_worker={i:dict(Counter(r['kind'] for r in records if r['worker']==i)) for i in range(1,4)})
+    summary['validation'] = dict(Counter(k+'_'+v for r in records for k,v in r.get('checks',{}).items()))
+    promo = Counter()
+    for r in records:
+        promo.update(r.get('promo_audit',{}))
+    summary['promotion'] = dict(promo)
+    summary['catalog_requests'] = catalog_index
+    summary['usable_pages'] = sum(bool(r.get('count')) for r in records)
     print('render_summary',json.dumps(summary),flush=True)
     Path('render-summary.json').write_text(json.dumps(summary,indent=2))
     if stop or not count:

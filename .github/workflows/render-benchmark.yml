@@ -34,9 +34,13 @@ jobs:
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
         run: |
-          if grep -qx 'sales-2h-3' experiments/render-request.txt; then
+          if grep -qx 'sales-45m-3' experiments/render-request.txt; then
             unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
-            timeout 122m python -u -m vintedwatch.sale_trial
+            export SALE_TRIAL=45m
+            timeout 45m python -u -m vintedwatch.sale_trial
+          elif grep -qx 'sales-2h-3' experiments/render-request.txt; then
+            unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
+            SALE_TRIAL=2h timeout 122m python -u -m vintedwatch.sale_trial
           else
             timeout 15m python -u -m vintedwatch.adaptive_probe
           fi
@@ -47,7 +51,9 @@ jobs:
           path: |
             render-report.jsonl
             render-summary.json
+            sale-state.json
             sale-summary.json
             sale-events.jsonl
             sale-pages.jsonl
           retention-days: 3
+

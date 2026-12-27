@@ -43,7 +43,7 @@ def verdict(html, resolved, iid):
         res=set(re.findall(r'"is_reserved"\s*:\s*(true|false)',text))
         reserved |= 'true' in res
         live |= 'true' in can
-        sold |= can=={'false'} and res=={'false'} and 'InStock' not in text
+        # Unavailable and unreserved can also mean withdrawn. Require a sold label.
     if live and sold or reserved and sold:
         return 'conflict', []
     if reserved:

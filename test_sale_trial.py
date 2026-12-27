@@ -10,6 +10,10 @@ def test_verdict():
     assert s.verdict('<button>Sold</button><button>Buy now</button>',url,12345678)[0]=='conflict'
     assert s.verdict('<p>Sold</p>',url,12345678)[0]=='unknown'
 
+    unavailable='<script>{"item_id":12345678,"can_buy":false,"is_reserved":false}</script>'
+    assert s.verdict(unavailable,url,12345678)[0]=='unknown'
+    assert s.verdict(unavailable+'<button>Venduto</button>',url,12345678)[0]=='likely_sold'
+
 def test_book():
     b=s.Book()
     b.see({'id':100},1,1)

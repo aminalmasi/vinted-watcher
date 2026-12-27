@@ -1,0 +1,307 @@
+"""Two-hour Oracle-only experiment. All state local to the job."""
+import json
+import re
+import time
+import unicodedata
+from collections import Counter, defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
+from statistics import median
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
+from .adaptive_probe import interleave, workers
+from .html_adapter import listing_id
+from .render_probe import fetch, tracker
+
+WINDOW, LIMIT, DAY = 7200, 2160, 86400
+FAST, SWEEP = 180, 1320
+RETRY = {'ReadTimeout','ConnectTimeout','ConnectionError','Timeout','no_cards','ChunkedEncodingError'}
+
+
+def verdict(html, resolved, iid):
+    soup = BeautifulSoup(html, 'html.parser')
+    meta = soup.select_one('meta[property="og:url"]')
+    if listing_id(resolved)!=iid or (meta and listing_id(meta.get('content'))!=iid):
+        return 'identity_unknown', []
+    labels=set()
+    for el in soup.select('button, [role=status], [data-testid*="status"], [data-testid*="sold"], [data-testid*="reserved"], [data-testid*="badge"], [data-testid*="banner"]'):
+        if el.find_parent('a',href=re.compile('/items/')) or el.find_parent(attrs={'data-testid':re.compile('product-item-id-')}):
+            continue
+        if el.has_attr('disabled') or el.get('aria-disabled')=='true':
+            continue
+        labels.add(el.get_text(' ',strip=True).casefold().strip('! .'))
+    sold=bool(labels & {'sold','venduto','venduta','item sold','articolo venduto'})
+    live=bool(labels & {'buy now','acquista','acquista ora'})
+    reserved=bool(labels & {'reserved','prenotato','prenotata','riservato'})
+    # If server data exists, use only a single unambiguous item identity.
+    text=html.replace(chr(92)+'"', '"')
+    ids=set(re.findall(r'"item_id"\s*:\s*"?(\d+)',text))
+    if ids=={str(iid)}:
+        can=set(re.findall(r'"can_buy"\s*:\s*(true|false)',text))
+        res=set(re.findall(r'"is_reserved"\s*:\s*(true|false)',text))
+        reserved |= 'true' in res
+        live |= 'true' in can
+        sold |= can=={'false'} and res=={'false'} and 'InStock' not in text
+    if live and sold or reserved and sold:
+        return 'conflict', []
+    if reserved:
+        return 'reserved', []
+    if live:
+        return 'live', []
+    if not sold:
+        return 'unknown', []
+    photos=[]
+    for el in soup.select('meta[property="og:image"], img[data-testid^="item-photo-"], [data-testid^="item-photo-"] img'):
+        url=el.get('content') or el.get('src') or ''
+        if re.match(r'^https://images\d*\.vinted\.net/',url):
+            photos.append(url)
+    if not photos:
+        photos=[u for u in tracker.page_extra(html).get('photos',[]) if isinstance(u,str) and re.match(r'^https://images\d*\.vinted\.net/',u)]
+    return 'likely_sold', list(dict.fromkeys(photos))
+
+
+def norm(name):
+    return ''.join(c for c in unicodedata.normalize('NFKD',name.casefold()) if c.isalnum())
+
+
+def assign(row, root, units):
+    if not row.get('brand') or not row.get('price'):
+        return None
+    name=norm(row['brand'])
+    for u in units:
+        b,r,low,high=u
+        if root!=r or not (low or 0)<=row['price']<(high or float('inf')):
+            continue
+        aliases=[norm(x) for x in b.split(' / ')]
+        if name in aliases or (name=='yvessaintlaurent' and 'saintlaurent' in aliases):
+            return u
+    return None
+
+
+class Book:
+    def __init__(self):
+        self.items={}
+        self.pending=deque()
+        self.candidates=set()
+        self.returned=set()
+        self.closed=set()
+        self.stats=Counter()
+
+    def see(self,row,unit,at):
+        i=row['id']
+        if i in self.closed:
+            self.stats['post_verdict_sightings']+=1
+            return
+        old=self.items.get(i,{})
+        if old.get('last',-1)>at:
+            return
+        if old.get('miss',0)>=2:
+            self.returned.add(i)
+        self.items[i]=dict(row=row,unit=unit or old.get('unit'),last=at,miss=0,
+                           promo=bool(row.get('promoted')),checked=old.get('checked',-1))
+
+    def finish(self,unit,started,ended,covered,seen,floor):
+        for i,v in list(self.items.items()):
+            if i<floor:
+                del self.items[i]
+                continue
+            if v['unit']!=unit or i in seen or v['last']>=started or v['promo']:
+                continue
+            if not covered:
+                self.stats['skipped_missing_uncovered']+=1
+                continue
+            v['miss']+=1
+            if v['miss']==1:
+                v['first_miss']=ended
+                self.stats['first_miss']+=1
+            if v['miss']>=2 and v['checked']<v['first_miss'] and not v.get('queued'):
+                self.pending.append((i,v['last']))
+                self.candidates.add(i)
+                v['queued']=True
+
+
+def gap_metrics(values,end):
+    seq=[0]+values+[end]
+    gaps=[round(b-a,1) for a,b in zip(seq,seq[1:])]
+    return dict(polls=len(values),max_gap=max(gaps),over_23m=sum(g>1380 for g in gaps))
+
+
+def main():
+    keys=workers()[:3]
+    brands=json.loads(Path(tracker.SHOE_BRANDS).read_text())
+    brands['Miu Miu / Maison Margiela / Ferragamo']=[1745,639289,9137093]
+    merged=sorted({i for group in brands.values() for i in group})
+    units=interleave([tuple(u) for u in tracker.shoe_units(json.loads(Path(tracker.SHOE_BANDS).read_text()),list(brands))])
+    pts=tracker.clock_points(tracker.load_state())
+    if len(pts)<2:
+        raise SystemExit('Missing clock calibration')
+    base=time.time()
+    start=time.monotonic()
+    elapsed=lambda:time.monotonic()-start
+    print('sale_trial_v1',len(keys),'workers',len(units),'bands','clock_age_hours',round((base-pts[-1][0])/3600,1),flush=True)
+    stats,states=Counter(),Counter()
+    book=Book()
+    fast,full,retry=deque(),deque(),deque()
+    active={}
+    jobs={}
+    idle=list(range(3))
+    polls=defaultdict(list)
+    covered=defaultdict(list)
+    last_head={}
+    tick=next_full=issued=failures=0
+    stop=False
+    def report():
+        end=elapsed()
+        gaps=[gap_metrics(covered[u],end) for u in units]
+        data=dict(seconds=round(end,1),requests=issued,stopped=stop,stats=dict(stats),
+                  bands=len(units),ever_covered=sum(g['polls']>0 for g in gaps),
+                  bands_covered_twice=sum(g['polls']>=2 for g in gaps),
+                  bands_gap_over_23m=sum(g['over_23m']>0 for g in gaps),
+                  fast_gaps={r:gap_metrics(polls[r],end) for r in tracker.ROOTS},
+                  candidates=len(book.candidates),reappeared=len(book.returned),
+                  tracking=dict(book.stats),states=dict(states),pending=len(book.pending),
+                  eligible_pending=sum(v['queued'] for v in book.items.values() if v.get('queued')),
+                  currently_unmapped=sum(v['unit'] is None for v in book.items.values()))
+        Path('sale-summary.json').write_text(json.dumps(data,indent=2))
+        print('sale_summary',json.dumps(data),flush=True)
+
+    def push(worker,lane,u,page,attempt,record=None):
+        nonlocal issued
+        b,root,lo,hi=u
+        arg=record if page==0 else merged if lane=='fast' else brands[b]
+        f=pool.submit(fetch,worker+1,keys[worker],(b,arg,page),root,lo,hi)
+        jobs[f]=(worker,lane,u,page,attempt,record,elapsed())
+        issued+=1
+
+    with ThreadPoolExecutor(3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
+        while jobs or (not stop and issued<LIMIT and elapsed()<WINDOW-55):
+            now=elapsed()
+            if now>=tick:
+                fast.extend((('all',r,None,None),1) for r in tracker.ROOTS)
+                tick+=FAST
+            if now>=next_full and not full and not active:
+                full.extend((u,1) for u in units)
+                stats['sweeps_started']+=1
+                next_full=now+SWEEP
+            while idle and not stop and issued<LIMIT and elapsed()<WINDOW-55:
+                if fast:
+                    u,page=fast.popleft()
+                    push(idle.pop(), 'fast',u,page,0)
+                elif retry:
+                    push(idle.pop(),*retry.popleft())
+                elif book.pending and not any(args[1]=='verify' for args in jobs.values()):
+                    iid,last=book.pending.popleft()
+                    v=book.items.get(iid)
+                    if not v or v['last']!=last or v['miss']<2:
+                        continue
+                    v['checked']=elapsed()
+                    v['row']['verify_sale']=True
+                    push(idle.pop(),'verify',v['unit'],0,0,v['row'])
+                elif full:
+                    u,page=full.popleft()
+                    if page==1:
+                        active[u]=[elapsed(),set(),set()]
+                    push(idle.pop(),'full',u,page,0)
+                else:
+                    break
+            if not jobs:
+                if not stop and issued<LIMIT and elapsed()<WINDOW-55:
+                    time.sleep(1)
+                continue
+            done,_=wait(jobs,timeout=1,return_when=FIRST_COMPLETED)
+            for future in done:
+                worker,lane,u,page,attempt,record,sent=jobs.pop(future)
+                idle.append(worker)
+                rec,rows=future.result()
+                now=elapsed()
+                stop |= rec.get('stop',False)
+                stats[lane+'_requests']+=1
+                stats[rec['kind']]+=1
+                rec.update(lane=lane,root=u[1],low=u[2],high=u[3],sent=round(sent,2),attempt=attempt)
+                transient=rec['kind'] in RETRY or rec.get('target_http') in (500,502,503,504)
+                failures=failures+1 if transient else 0
+                stop |= failures>=6
+                if transient and not stop and not attempt:
+                    print(json.dumps(rec),file=log,flush=True)
+                    retry.append((lane,u,page,1,record))
+                    stats['retry_queued']+=1
+                    continue
+                if attempt:
+                    stats['retry_failed' if transient else 'retry_completed']+=1
+                floor=tracker.id_at(base+now-72*3600,pts)
+                grace=tracker.id_at(base+now-84*3600,pts)
+                if lane=='verify':
+                    i=record['id']
+                    v=book.items.get(i)
+                    status=rec.get('verdict','removed' if rec.get('target_http') in (404,410) else 'unknown')
+                    if not v or v['row'] is not record:
+                        stats['stale_check']+=1
+                        continue
+                    states[status]+=1
+                    v['queued']=False
+                    age=base-tracker.time_of(i,pts)
+                    low,high=age+v['last'],age+now
+                    event=dict(id=i,status=status,last_seen_age_min=round(low/60,1),
+                               first_missing_age_min=round((age+v['first_miss'])/60,1),
+                               verified_age_min=round(high/60,1),brand=record['brand'])
+                    if status=='likely_sold':
+                        event.update(photos=rec.pop('photo_urls',[]),listing=record)
+                        stats['sold_estimated_72h']+=int(0<=low<=high<=72*3600)
+                        stats['sold_last_seen_after_23m']+=int(low>=1380)
+                        stats['photo_urls']+=len(event['photos'])
+                    print(json.dumps(event),file=events,flush=True)
+                    if status in ('likely_sold','removed'):
+                        book.closed.add(i)
+                        del book.items[i]
+                    elif status in ('live','reserved'):
+                        v.update(miss=0,last=now)
+                else:
+                    valid=bool(rows) and len(rows)<=96 and not rec.get('partial_parse')
+                    if len(rows)>96:
+                        stats['oversized']+=1
+                    if valid:
+                        stats[lane+'_usable']+=1
+                    for i,row in rows.items():
+                        if i<floor and i not in book.items:
+                            continue
+                        unit=assign(row,u[1],units) if lane=='fast' or not valid else u
+                        if valid or i in book.items:
+                            book.see(row,unit,sent)
+                    if lane=='fast':
+                        if valid:
+                            polls[u[1]].append(now)
+                            if u[1] in last_head and not last_head[u[1]].intersection(rows):
+                                stats['head_no_overlap']+=1
+                            last_head[u[1]]=set(rows)
+                    else:
+                        begun,seen,organic=active[u]
+                        ids={i for i,r in rows.items() if not r['promoted']}
+                        overlap=bool(organic.intersection(ids))
+                        seen.update(rows)
+                        organic.update(ids)
+                        if valid and not overlap and len(ids)>=3 and median(ids)<=grace:
+                            outcome='boundary'
+                            covered[u].append(now)
+                        elif not valid or overlap or page>=10 or len(rows)<96:
+                            outcome='overlap' if overlap else 'uncovered'
+                        else:
+                            outcome='next'
+                            full.appendleft((u,page+1))
+                        stats[outcome]+=1
+                        rec['outcome']=outcome
+                        if outcome!='next':
+                            book.finish(u,begun,now,outcome=='boundary',seen,grace)
+                            del active[u]
+                            if not active and not full:
+                                stats['sweeps_finished']+=1
+                                report()
+                print(json.dumps(rec),file=log,flush=True)
+                if sum(stats[k+'_requests'] for k in ('fast','full','verify'))%50==0:
+                    report()
+    report()
+    if stop or not stats['boundary']:
+        raise SystemExit('Trial stopped or no reliable boundaries')
+
+if __name__=='__main__':
+    main()

@@ -10,6 +10,8 @@ def test_adaptive():
     assert a.coverage(rows,set(),20,1,False)=='next'
     assert a.coverage(rows,{1},50,1,False)=='overlap'
     assert a.coverage(rows,set(),50,1,True)=='incomplete'
+    assert a.coverage({**rows,96:{'promoted':False}},set(),50,1,False)=='oversized'
+    assert a.interleave([('A',1),('A',2),('B',1)])==[('A',1),('B',1),('A',2)]
     h=a.History()
     for current,covered in [({101},True),(set(),True),(set(),False),(set(),True)]:
         h.compare('unit',current,current,covered,100)

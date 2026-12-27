@@ -22,7 +22,23 @@ def workers():
     return keys
 
 
+def interleave(units):
+    # Avoid starving later brands when a sweep exceeds its time budget.
+    groups = {}
+    for unit in units:
+        groups.setdefault(unit[0], deque()).append(unit)
+    result = []
+    while any(groups.values()):
+        for group in groups.values():
+            if group:
+                result.append(group.popleft())
+    return result
+
+
 def coverage(rows, seen, floor, page, partial):
+    if len(rows)>96:
+        return 'oversized'
+
     ids = sorted(i for i,r in rows.items() if not r['promoted'])
     if partial or not ids:
         return 'incomplete'
@@ -62,6 +78,7 @@ def main():
     brands['Miu Miu / Maison Margiela / Ferragamo']=[1745,639289,9137093]
     merged=sorted({i for group in brands.values() for i in group})
     units=[tuple(u) for u in tracker.shoe_units(json.loads(Path(tracker.SHOE_BANDS).read_text()),list(brands))]
+    units=interleave(units)
     points=tracker.clock_points(tracker.load_state())
     if len(points)<2:
         raise SystemExit('No ID clock calibration')
@@ -134,6 +151,12 @@ def main():
                 stop |= rec.get('stop',False)
                 rec.update(lane=lane,root=u[1],low=u[2],high=u[3],tick=tick,sent=round(sent,2))
                 counts[lane+'_requests']+=1
+                if len(rows)>96:
+                    rec['excluded_oversized_count']=len(rows)
+                    counts['oversized_excluded']+=1
+                    rec['fields']={}
+                    rec['promo_audit']={}
+                    rows={}
                 if lane!='detail':
                     failures=0 if rows else failures+1
                     stop |= failures>=6
@@ -173,6 +196,9 @@ def main():
         fields.update(r.get('fields',{}))
         validation.update(k+'_'+v for k,v in r.get('checks',{}).items())
         promo.update(r.get('promo_audit',{}))
+    counts['full_units_started']=sum(r['lane']=='full' and r['page']==1 for r in records)
+    counts['full_units_not_started']=len(units)-counts['full_units_started']
+    counts['full_brand_groups_started']=len({r['brand'] for r in records if r['lane']=='full'})
     summary=dict(workers=len(keys),requests=issued,elapsed=round(elapsed(),2),stopped=stop,
                  bands=len(units),outcomes=dict(outcomes),counts=dict(counts),
                  observed_estimated_72h=len(observed),unverified_two_misses=len(history.candidates),

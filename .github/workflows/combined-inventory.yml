@@ -1,0 +1,25 @@
+name: Combined inventory assessment
+on:
+  workflow_dispatch:
+    inputs:
+      catalog_url:
+        description: 'Public Vinted IT catalog URL with 13 brands and shoe categories selected'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  assess:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet -r requirements.txt beautifulsoup4
+      - name: Combined inventory assessment
+        env:
+          COMBINED_CATALOG_URL: ${{ inputs.catalog_url }}
+          PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
+        run: python -m vintedwatch.combined_inventory

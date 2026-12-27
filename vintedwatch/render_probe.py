@@ -209,6 +209,9 @@ def fetch(worker,key,task,root="16",lo=None,hi=None):
         rec['wait_status'] = ('unreported' if not steps else 'failed' if steps[0].get('error') or steps[0].get('success') is False else 'completed')
         html = doc['body']
         if page==0:
+            if ids.get('verify_sale'):
+                from .sale_trial import verdict
+                rec['verdict'],rec['photo_urls']=verdict(html,doc['resolved_url'],ids['id'])
             rec.update(kind='detail',checks=detail(html,ids,doc['resolved_url']))
             return rec, {}
         rows = parse(html) if diag.get('same_path') else {}

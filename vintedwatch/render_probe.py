@@ -186,9 +186,19 @@ def fetch(worker,key,task,root="16",lo=None,hi=None):
     rec = dict(worker=worker,brand=name,page=page)
     start = time.monotonic()
     try:
+        read_timeout=120 if os.getenv('SALE_TRIAL') else 40
+        if os.getenv('SALE_END_MONOTONIC'):
+            read_timeout=max(1,min(read_timeout,float(os.environ['SALE_END_MONOTONIC'])-start-6))
         r = requests.post(BETA,params={'api_key':key},json={'url':url,'device_type':'desktop',
-                          'premium':True,'render':render_options(page==0)},timeout=(6,40),allow_redirects=False)
+                          'premium':True,'render':render_options(page==0)},timeout=(6,read_timeout),allow_redirects=False)
         rec['api_http'] = r.status_code
+        if r.status_code == 429:
+            from email.utils import parsedate_to_datetime
+            value=r.headers.get('Retry-After','').strip()
+            try:
+                rec['retry_after']=int(value) if value.isdecimal() else max(0,parsedate_to_datetime(value).timestamp()-time.time())
+            except (TypeError,ValueError,OverflowError):
+                pass
         if r.status_code == 400:
             rec['bad_instruction'] = [k for k in ('selector','instructions','timeout','state','may_fail','render')
                                       if k in r.text.lower()]
@@ -310,3 +320,4 @@ def main():
 
 if __name__=='__main__':
     main()
+

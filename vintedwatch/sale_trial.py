@@ -20,7 +20,7 @@ FAST, SWEEP = 180, 1320
 RETRY = {'ReadTimeout','ConnectTimeout','ConnectionError','Timeout','no_cards','ChunkedEncodingError'}
 
 
-def verdict(html, resolved, iid):
+def verdict(html, resolved, iid, evidence=None):
     soup = BeautifulSoup(html, 'html.parser')
     meta = soup.select_one('meta[property="og:url"]')
     if listing_id(resolved)!=iid or (meta and listing_id(meta.get('content'))!=iid):
@@ -38,12 +38,40 @@ def verdict(html, resolved, iid):
     # If server data exists, use only a single unambiguous item identity.
     text=html.replace(chr(92)+'"', '"')
     ids=set(re.findall(r'"item_id"\s*:\s*"?(\d+)',text))
-    if ids=={str(iid)}:
-        can=set(re.findall(r'"can_buy"\s*:\s*(true|false)',text))
-        res=set(re.findall(r'"is_reserved"\s*:\s*(true|false)',text))
-        reserved |= 'true' in res
-        live |= 'true' in can
-        # Unavailable and unreserved can also mean withdrawn. Require a sold label.
+    # Only use flags directly on an object identifying this listing.
+    flags={k:set() for k in ('can_buy','is_reserved','is_sold','is_hidden','is_deleted')}
+    for match in re.finditer(r'"item_id"\s*:\s*"?'+str(iid)+r'(?!\d)',text):
+        pos=match.start()
+        # Decode the innermost matching object, ignoring nested recommendations.
+        left=pos
+        for _ in range(24):
+            left=text.rfind('{',max(0,pos-32768),left)
+            if left<0:
+                break
+            try:
+                obj,end=json.JSONDecoder().raw_decode(text,left)
+            except (ValueError,RecursionError):
+                continue
+            if end<=pos:
+                continue
+            if str(obj.get('item_id'))==str(iid):
+                for key in flags:
+                    if isinstance(obj.get(key),bool):
+                        flags[key].add(str(obj[key]).lower())
+            break
+    if evidence is not None:
+        evidence.update(item_ids=len(ids),matched_id=str(iid) in ids,
+                        flags={k:sorted(v) for k,v in flags.items()},
+                        sold_label=sold,live_label=live,reserved_label=reserved,
+                        page_can_buy=sorted(set(re.findall(r'"can_buy"\s*:\s*(true|false)',text))),
+                        in_stock='InStock' in text)
+    if any(len(v)>1 for v in flags.values()):
+        return 'conflict', []
+    reserved |= 'true' in flags['is_reserved']
+    live |= 'true' in flags['can_buy']
+    sold |= 'true' in flags['is_sold']
+    if sold and ('false' in flags['is_sold'] or 'true' in flags['is_hidden'] or 'true' in flags['is_deleted']):
+        return 'conflict', []
     if live and sold or reserved and sold:
         return 'conflict', []
     if reserved:
@@ -57,8 +85,8 @@ def verdict(html, resolved, iid):
         url=el.get('content') or el.get('src') or ''
         if re.match(r'^https://images\d*\.vinted\.net/',url):
             photos.append(url)
-    if not photos:
-        photos=[u for u in tracker.page_extra(html).get('photos',[]) if isinstance(u,str) and re.match(r'^https://images\d*\.vinted\.net/',u)]
+    extra=tracker.page_extra(html).get('photos') or []
+    photos.extend(u for u in extra if isinstance(u,str) and re.match(r'^https://images\d*\.vinted\.net/',u))
     return 'likely_sold', list(dict.fromkeys(photos))
 
 
@@ -201,7 +229,9 @@ def main():
         checkpoint(book,base)
         end=elapsed()
         gaps=[gap_metrics(covered[u],end) for u in units]
-        data=dict(target_sweeps=2 if short else None,retries_pending=len(retry),seconds=round(end,1),requests=issued,stopped=stop,stats=dict(stats),
+        data=dict(tracked=len(book.items),clock_age_hours=round((base+end-pts[-1][0])/3600,2),
+                  newest_age_minutes=round((base+end-tracker.time_of(max(book.items),pts))/60,1) if book.items else None,
+                  target_sweeps=2 if short else None,retries_pending=len(retry),seconds=round(end,1),requests=issued,stopped=stop,stats=dict(stats),
                   bands=len(units),ever_covered=sum(g['polls']>0 for g in gaps),
                   bands_covered_twice=sum(g['polls']>=2 for g in gaps),
                   bands_gap_over_23m=sum(g['over_23m']>0 for g in gaps),
@@ -272,7 +302,12 @@ def main():
                 rec,rows=future.result()
                 now=elapsed()
                 limited=rec.get('api_http')==429
+                server_error=rec.get('api_http') in (500,502,503,504)
                 pause=cooldown(rec,streak[worker])
+                if server_error:
+                    rec['stop']=False
+                    pause=30*(attempt+1)
+                    stats['api_5xx']+=1
                 streak[worker]=streak[worker]+1 if limited else 0
                 ready[worker]=now+pause
                 if pause:
@@ -286,10 +321,12 @@ def main():
                 stats[rec['kind']]+=1
                 rec.update(lane=lane,root=u[1],low=u[2],high=u[3],sent=round(sent,2),attempt=attempt)
                 incomplete=lane!='verify' and (rec.get('partial_parse') or len(rows)>96)
-                transient=limited or incomplete or rec['kind'] in RETRY or rec.get('target_http') in (500,502,503,504)
+                transient=server_error or limited or incomplete or rec['kind'] in RETRY or rec.get('target_http') in (500,502,503,504)
                 failures=failures+1 if transient and not pause and not incomplete else 0
                 stop |= failures>=6
-                if transient and not stop and attempt<(2 if limited else 1):
+                if lane=='verify' and rec.get('evidence',{}).get('page_can_buy')==['false']:
+                    stats['legacy_unbuyable_pages']+=1
+                if transient and not stop and attempt<(2 if limited or server_error else 1):
                     print(json.dumps(rec),file=log,flush=True)
                     retry.append((now+pause,worker if limited or pause else None,lane,u,page,attempt+1,record))
                     stats['retry_queued']+=1
@@ -312,6 +349,8 @@ def main():
                     event=dict(id=i,status=status,last_seen_age_min=round(low/60,1),
                                first_missing_age_min=round((age+v['first_miss'])/60,1),
                                verified_age_min=round(high/60,1),brand=record['brand'])
+                    event['evidence']=rec.get('evidence',{})
+                    event['request_kind']=rec['kind']
                     if status=='likely_sold':
                         event.update(photos=rec.pop('photo_urls',[]),listing=record)
                         stats['sold_estimated_72h']+=int(0<=low<=high<=72*3600)
@@ -388,5 +427,6 @@ def main():
 
 if __name__=='__main__':
     main()
+
 
 

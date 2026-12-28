@@ -285,6 +285,7 @@ def main():
         parsed=urlsplit(proxy)
         if parsed.scheme not in ('http','https') or not (parsed.hostname or '').endswith('.dataimpulse.com'):
             raise SystemExit('Missing or unsupported DataImpulse PROXY_URL')
+    paid_disabled=False
     bad_paid=0
     keys=workers()[:3]
     brands=json.loads(Path(tracker.SHOE_BRANDS).read_text())
@@ -369,7 +370,7 @@ def main():
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1
                 next_full=now+SWEEP
-            if paid and not stop and now<deadline and issued<limit and not any(a[1]=='verify' for a in jobs.values()):
+            if paid and not paid_disabled and not stop and now<deadline and issued<limit and not any(a[1]=='verify' for a in jobs.values()):
                 while book.pending:
                     iid,last=book.pending.popleft()
                     v=book.items.get(iid)
@@ -377,7 +378,8 @@ def main():
                         continue
                     if stats['paid_attempts']>=300:
                         book.pending.appendleft((iid,last))
-                        stop=True
+                        paid_disabled=True
+                        stats["paid_cap"]=1
                         break
                     v['checked']=now
                     stats['paid_attempts']+=1
@@ -439,7 +441,11 @@ def main():
                 else:
                     stats['paid_body_bytes']+=rec['body_bytes']
                     bad_paid=bad_paid+1 if rec['kind']!='detail' else 0
-                    stop |= bad_paid>=3
+                    if rec.get('stop') or bad_paid>=3:
+                        paid_disabled=True
+                        stats['paid_disabled']=1
+                        rec['verification_paused']=True
+                        rec['stop']=False
                 if pause:
                     rec['cooldown_seconds']=pause
                     stats['cooldowns']+=1
@@ -499,6 +505,9 @@ def main():
                         del book.items[i]
                     elif status in ('live','reserved'):
                         v.update(miss=0,last=now)
+                    elif paid_disabled:
+                        v['queued']=True
+                        book.pending.append((i,v['last']))
                     elif v.get('rechecks',0)<1:
                         # Allow one more check only after another covered miss.
                         v['rechecks']=1
@@ -560,6 +569,8 @@ def main():
                 if sum(stats[k+'_requests'] for k in ('fast','full','verify'))%25==0:
                     report()
     report()
+    if paid_disabled:
+        raise SystemExit('Residential verification paused, see saved candidate queue')
     if stress and (stats['sweeps_finished']<3 or elapsed()<deadline):
         raise SystemExit('Stress trial incomplete')
     if short and stats['sweeps_finished']<2:
@@ -569,6 +580,7 @@ def main():
 
 if __name__=='__main__':
     main()
+
 
 
 

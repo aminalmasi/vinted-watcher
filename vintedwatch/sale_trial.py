@@ -179,8 +179,12 @@ def main():
     book=restore(base)
     short=os.getenv('SALE_TRIAL')=='45m'
     window,limit=(2700,810) if short else (WINDOW,LIMIT)
+    stress=os.getenv('SALE_TRIAL')=='5h'
+    if stress:
+        window,limit=18000,5400
+    rescanned=set()
     deadline=window-20
-    if short:
+    if short or stress:
         os.environ['SALE_END_MONOTONIC']=str(start+window-10)
     ready=[0]*3
     streak=[0]*3
@@ -224,6 +228,7 @@ def main():
                 fast.extend((('all',r,None,None),1) for r in tracker.ROOTS)
                 tick+=FAST
             if now<deadline and now>=next_full and not full and not active and (not short or stats['sweeps_started']<2):
+                rescanned.clear()
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1
                 next_full=now+SWEEP
@@ -232,7 +237,7 @@ def main():
                 if ready[idle[-1]]>elapsed():
                     break
                 due=next((x for x in retry if x[0]<=elapsed() and (x[1] is None or x[1] in idle)),None)
-                if due:
+                if due and not fast:
                     retry.remove(due)
                     w=idle.pop() if due[1] is None else due[1]
                     if due[1] is not None:
@@ -318,6 +323,11 @@ def main():
                         del book.items[i]
                     elif status in ('live','reserved'):
                         v.update(miss=0,last=now)
+                    elif v.get('rechecks',0)<1:
+                        # Allow one more check only after another covered miss.
+                        v['rechecks']=1
+                        v['checked']=v['first_miss']-1
+                        stats['deferred_checks']+=1
                 else:
                     valid=bool(rows) and len(rows)<=96 and not rec.get('partial_parse')
                     if len(rows)>96:
@@ -353,6 +363,13 @@ def main():
                         stats[outcome]+=1
                         rec['outcome']=outcome
                         if outcome!='next':
+                            if stress and outcome=='overlap' and u not in rescanned and len(rescanned)<6:
+                                # Restart from page one without counting this pass as a miss.
+                                rescanned.add(u)
+                                full.append((u,1))
+                                stats['overlap_rescans']+=1
+                            elif u in rescanned and outcome=='boundary':
+                                stats['overlap_recovered']+=1
                             book.finish(u,begun,now,outcome=='boundary',seen,grace)
                             del active[u]
                             if not active and not full:
@@ -362,6 +379,8 @@ def main():
                 if sum(stats[k+'_requests'] for k in ('fast','full','verify'))%25==0:
                     report()
     report()
+    if stress and (stats['sweeps_finished']<3 or elapsed()<deadline):
+        raise SystemExit('Stress trial incomplete')
     if short and stats['sweeps_finished']<2:
         raise SystemExit('Incomplete: fewer than two sweeps finished')
     if stop or not stats['boundary']:
@@ -369,4 +388,5 @@ def main():
 
 if __name__=='__main__':
     main()
+
 

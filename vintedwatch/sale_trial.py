@@ -205,11 +205,22 @@ def main():
     print('sale_trial_v2',len(keys),'workers',len(units),'bands','clock_age_hours',round((base-pts[-1][0])/3600,1),flush=True)
     stats,states=Counter(),Counter()
     book=restore(base)
-    short=os.getenv('SALE_TRIAL')=='45m'
+    preflight=os.getenv('SALE_TRIAL')=='preflight'
+    short=preflight or os.getenv('SALE_TRIAL')=='45m'
+    probes=deque()
+    controls=set()
+    if preflight:
+        for url in ['https://www.vinted.it/items/11319717760-pumps-von-saint-laurent-orginal', 'https://www.vinted.it/items/11322877149-golden-goose-femme', 'https://www.vinted.it/items/11332175164-bottega-veneta-sneakers-orbit-flash-sea-salt-black-taile-47-eu', 'https://www.vinted.it/items/11337067198-maison-margiela-gats', 'https://www.vinted.it/items/11337638541-prada-cup', 'https://www.vinted.it/items/11339286362-prada-boots', 'https://www.vinted.it/items/11339406617-neuf-38', 'https://www.vinted.it/items/11339603590-maison-margielagats-size-39']:
+            probes.append(dict.fromkeys(('title','brand','condition','size','price','thumbnail')) |
+                          dict(id=listing_id(url),url=url,verify_sale=True,source='overnight'))
     window,limit=(2700,810) if short else (WINDOW,LIMIT)
     stress=os.getenv('SALE_TRIAL')=='5h'
     if stress:
         window,limit=18000,5400
+    if preflight:
+        window,limit=min(3180,int(os.environ['PREFLIGHT_END'])-int(base)),954
+        if window<60:
+            raise SystemExit('Preflight window closed')
     rescanned=set()
     deadline=window-20
     if short or stress:
@@ -284,6 +295,9 @@ def main():
                     v['checked']=elapsed()
                     v['row']['verify_sale']=True
                     push(idle.pop(),'verify',v['unit'],0,0,v['row'])
+                elif probes and not any(args[1] in ('probe','verify') for args in jobs.values()):
+                    record=probes.popleft()
+                    push(idle.pop(),'probe',(record['source'],'diagnostic',None,None),0,0,record)
                 elif full:
                     u,page=full.popleft()
                     if page==1:
@@ -335,7 +349,11 @@ def main():
                     stats['retry_failed' if transient or rec['kind'] not in ('parsed','detail') else 'retry_completed']+=1
                 floor=tracker.id_at(base+now-72*3600,pts)
                 grace=tracker.id_at(base+now-84*3600,pts)
-                if lane=='verify':
+                if lane=='probe':
+                    status=rec.get('verdict',rec['kind'])
+                    stats[record['source']+'_'+status]+=1
+                    rec.update(probe_id=record['id'],photo_count=len(rec.pop('photo_urls',[])))
+                elif lane=='verify':
                     i=record['id']
                     v=book.items.get(i)
                     status=rec.get('verdict','removed' if rec.get('target_http') in (404,410) else 'unknown')
@@ -373,6 +391,11 @@ def main():
                         stats['oversized']+=1
                     if valid:
                         stats[lane+'_usable']+=1
+                        if preflight and lane=='fast' and u[1] not in controls:
+                            control=next((r for r in rows.values() if r.get('url') and not r.get('promoted')),None)
+                            if control:
+                                controls.add(u[1])
+                                probes.append(dict(control,verify_sale=True,source='fresh'))
                     for i,row in rows.items():
                         if i<floor and i not in book.items:
                             continue
@@ -402,7 +425,7 @@ def main():
                         stats[outcome]+=1
                         rec['outcome']=outcome
                         if outcome!='next':
-                            if stress and outcome=='overlap' and u not in rescanned and len(rescanned)<6:
+                            if (stress or preflight) and outcome=='overlap' and u not in rescanned and len(rescanned)<6:
                                 # Restart from page one without counting this pass as a miss.
                                 rescanned.add(u)
                                 full.append((u,1))
@@ -427,6 +450,7 @@ def main():
 
 if __name__=='__main__':
     main()
+
 
 
 

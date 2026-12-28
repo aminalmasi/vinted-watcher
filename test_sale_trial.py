@@ -156,3 +156,9 @@ if __name__=='__main__':
         test_trial(blocked=True)
     photo='https://images1.vinted.net/t/abc/test.jpg'
     assert s.verdict('<button>Venduto</button><meta property="og:image" content="'+photo+'">','https://www.vinted.it/items/12345678-boot',12345678)==('likely_sold',[photo])
+
+
+if __name__=='__main__':
+    ev={}
+    assert s.verdict('<span itemprop="upload_date">3 ore fa</span>','https://www.vinted.it/items/12345678-boot',12345678,ev)[0]=='unknown'
+    assert ev['display_age_min']==180 and ev['display_precision']=='hour'

@@ -20,6 +20,25 @@ FAST, SWEEP = 180, 1320
 RETRY = {'ReadTimeout','ConnectTimeout','ConnectionError','Timeout','no_cards','ChunkedEncodingError'}
 
 
+def classify_signals(flags,sold,live,reserved):
+    if any(len(v)>1 for v in flags.values()):
+        return 'conflict'
+    reserved |= 'true' in flags['is_reserved']
+    live |= 'true' in flags['can_buy']
+    sold |= 'true' in flags['is_sold']
+    if sold and ('false' in flags['is_sold'] or 'true' in flags['is_hidden'] or 'true' in flags['is_deleted']):
+        return 'conflict'
+    if live and sold or reserved and sold:
+        return 'conflict'
+    if reserved:
+        return 'reserved'
+    if live:
+        return 'live'
+    if not sold:
+        return 'unknown'
+    return 'likely_sold'
+
+
 def verdict(html, resolved, iid, evidence=None):
     soup = BeautifulSoup(html, 'html.parser')
     meta = soup.select_one('meta[property="og:url"]')
@@ -65,21 +84,17 @@ def verdict(html, resolved, iid, evidence=None):
                         sold_label=sold,live_label=live,reserved_label=reserved,
                         page_can_buy=sorted(set(re.findall(r'"can_buy"\s*:\s*(true|false)',text))),
                         in_stock='InStock' in text)
-    if any(len(v)>1 for v in flags.values()):
-        return 'conflict', []
-    reserved |= 'true' in flags['is_reserved']
-    live |= 'true' in flags['can_buy']
-    sold |= 'true' in flags['is_sold']
-    if sold and ('false' in flags['is_sold'] or 'true' in flags['is_hidden'] or 'true' in flags['is_deleted']):
-        return 'conflict', []
-    if live and sold or reserved and sold:
-        return 'conflict', []
-    if reserved:
-        return 'reserved', []
-    if live:
-        return 'live', []
-    if not sold:
-        return 'unknown', []
+        from datetime import datetime, timezone
+        from .html_adapter import age, val
+        observed=datetime.now(timezone.utc)
+        raw=val(soup.select_one('[itemprop="upload_date"]'))
+        ts,unit=age(raw,observed)
+        if ts is not None:
+            evidence.update(display_age_min=round((observed.timestamp()-ts)/60,1),
+                            display_precision=unit)
+    state=classify_signals(flags,sold,live,reserved)
+    if state!='likely_sold':
+        return state,[]
     photos=[]
     for el in soup.select('meta[property="og:image"], img[data-testid^="item-photo-"], [data-testid^="item-photo-"] img'):
         url=el.get('content') or el.get('src') or ''
@@ -492,6 +507,8 @@ def main():
                                verified_age_min=round(high/60,1),brand=record['brand'])
                     event['evidence']=rec.get('evidence',{})
                     event['request_kind']=rec['kind']
+                    if 'display_age_min' in event['evidence']:
+                        event['id_age_minus_display_min']=round(high/60-event['evidence']['display_age_min'],1)
                     if status=='possible_sale':
                         event.update(photos=rec.pop('photo_urls',[]),listing=record)
                     if status=='likely_sold':
@@ -580,6 +597,7 @@ def main():
 
 if __name__=='__main__':
     main()
+
 
 
 

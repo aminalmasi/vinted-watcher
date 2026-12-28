@@ -14,6 +14,16 @@ def test_verdict():
     assert s.verdict(unavailable,url,12345678)[0]=='unknown'
     assert s.verdict(unavailable+'<button>Venduto</button>',url,12345678)[0]=='likely_sold'
 
+    signals={}
+    assert s.verdict('<script>{"item_id":12345678,"is_sold":true}</script>',url,12345678,signals)[0]=='likely_sold'
+    assert signals['flags']['is_sold']==['true']
+    assert s.verdict('{"item_id":77777777,"is_sold":true}',url,12345678)[0]=='unknown'
+    assert s.verdict('{"item_id":12345678,"is_reserved":true,"is_sold":true}',url,12345678)[0]=='conflict'
+    assert s.verdict('{"item_id":12345678,"can_buy":true}',url,12345678)[0]=='live'
+
+    nested='{"item_id":12345678,"other":{"item_id":99999999,"is_sold":true},"can_buy":true}'
+    assert s.verdict(nested,url,12345678)[0]=='live'
+
 def test_book():
     b=s.Book()
     b.see({'id':100},1,1)
@@ -59,11 +69,13 @@ def test_trial():
                 return dict(r,kind='api_error',api_http=429,retry_after=55,stop=True),{}
             if n[0]==3:
                 ids.append(101)
+            if n[0]==4:
+                return dict(r,kind='api_error',api_http=500,stop=True),{}
         return r,{i:dict(id=i,brand='Gucci',promoted=False,price=25,url='https://www.vinted.it/items/12345678-item') for i in ids}
     with tempfile.TemporaryDirectory() as d,contextlib.chdir(d),patch.object(s,'FAST',15),patch.object(s,'workers',return_value=['1','2','3']),patch.object(s,'fetch',fake),patch.object(s.tracker,'shoe_units',return_value=[('Gucci','16',0,None)]),patch.object(s.tracker,'id_at',return_value=90),patch.object(s.tracker,'time_of',return_value=s.time.time()-3600),patch.object(s.time,'monotonic',elapsed),patch.object(s.time,'sleep',side_effect=lambda n:clock.__setitem__(0,clock[0]+n)),contextlib.redirect_stdout(io.StringIO()):
         s.main()
         report=json.load(open('sale-summary.json'))
-        assert report['states']=={'unknown':1,'likely_sold':1} and checks==[101,101] and report['stats']['retry_completed']==1 and report['stats']['api_429']==1 and not report['stopped'],report
+        assert report['states']=={'unknown':1,'likely_sold':1} and checks==[101,101] and report['stats']['retry_completed']==2 and report['stats']['api_5xx']==1 and report['stats']['api_429']==1 and not report['stopped'],report
         assert report['stats']['sold_last_seen_after_23m']==1
         assert calls[0][0]==calls[1][0]==calls[2][0]
         assert calls[1][1]-calls[0][1]>=30 and calls[2][1]-calls[1][1]>=55
@@ -77,5 +89,6 @@ if __name__=='__main__':
     test_verdict()
     test_book()
     test_trial()
+
 
 

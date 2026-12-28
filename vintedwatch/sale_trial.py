@@ -208,6 +208,10 @@ def residential(row,proxy):
                     rec['verdict']='removed'
                     return rec,{}
                 if resp.status_code!=200:
+                    sample=next(iter(resp.iter_content(8192)),b'').lower()
+                    rec['body_bytes']=resp.raw.tell()
+                    rec['markers']=[k for k in ('captcha','cloudflare','datadome','dataimpulse','access denied','forbidden','proxy authentication') if k.encode() in sample]
+                    rec['challenge']=resp.headers.get('cf-mitigated')=='challenge'
                     rec.update(kind='residential_http',stop=resp.status_code in (401,403,407,429))
                     return rec,{}
                 buf=bytearray()
@@ -236,6 +240,43 @@ def residential(row,proxy):
         rec['seconds']=round(time.monotonic()-start,2)
     return rec,{}
 
+
+def diagnose():
+    import requests
+    proxy=os.environ.get('PROXY_URL','').strip()
+    if not (urlsplit(proxy).hostname or '').endswith('.dataimpulse.com'):
+        raise SystemExit('Missing DataImpulse configuration')
+    def log(stage,**data):
+        print('CHECK',stage,json.dumps(data),flush=True)
+    with requests.Session() as session:
+        session.trust_env=False
+        session.proxies={'https':proxy}
+        try:
+            r=session.get('https://example.com/',timeout=(6,20),allow_redirects=False)
+            log('transport',http=r.status_code,expected='Example Domain' in r.text)
+        except Exception as exc:
+            log('transport',error=type(exc).__name__)
+    brands=json.loads(Path(tracker.SHOE_BRANDS).read_text())
+    ids=sorted({i for group in brands.values() for i in group}|{1745,639289,9137093})
+    fresh=None
+    with ThreadPoolExecutor(3) as pool:
+        jobs=[pool.submit(fetch,n,k,('all',ids,1),'16') for n,k in enumerate(workers()[:3],1)]
+        for job in jobs:
+            rec,rows=job.result()
+            log('oracle',worker=rec['worker'],kind=rec['kind'],count=len(rows),partial=rec.get('partial_parse'))
+            if rows and not rec.get('partial_parse') and len(rows)<=96:
+                fresh=next((v for v in rows.values() if not v.get('promoted') and v.get('url')),fresh)
+    prior=dict(id=11342277459,url='https://www.vinted.it/items/11342277459-louboutin-pigalle-beige-100mm')
+    for stage,row in [('fresh',fresh),('prior',prior)]:
+        if not row:
+            continue
+        rec,_=residential(row,proxy)
+        rec['photos']=len(rec.pop('photo_urls',[]))
+        log(stage,**rec)
+        if rec.get('stop') or rec['kind']=='residential_error':
+            raise SystemExit('Residential verification unavailable')
+    if not fresh:
+        raise SystemExit('No fresh control')
 
 def main():
     paid=os.getenv('SALE_TRIAL')=='hybrid5h'

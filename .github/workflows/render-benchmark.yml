@@ -27,7 +27,7 @@ jobs:
       - name: Bounded Oracle discovery and sale trial
         timeout-minutes: 305
         env:
-          PROXY_URL: ${{ github.event.head_commit.message == 'Launch final five-hour DataImpulse candidate test' && secrets.PROXY_URL || '' }}
+          PROXY_URL: ${{ (github.event.head_commit.message == 'Test pipeline stages separately' || github.event.head_commit.message == 'Launch final five-hour DataImpulse candidate test') && secrets.PROXY_URL || '' }}
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
           PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
@@ -35,7 +35,9 @@ jobs:
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
         run: |
-          if grep -qx 'hybrid-5h-3' experiments/render-request.txt; then
+          if grep -qx 'stage-tests' experiments/render-request.txt; then
+            timeout 5m python -u -c 'from vintedwatch.sale_trial import diagnose; diagnose()'
+          elif grep -qx 'hybrid-5h-3' experiments/render-request.txt; then
             unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
             SALE_TRIAL=hybrid5h timeout 301m python -u -m vintedwatch.sale_trial
           elif grep -qx 'preflight-20261228' experiments/render-request.txt; then

@@ -39,7 +39,7 @@ jobs:
             export PREFLIGHT_END=$(date -u -d '2026-12-28 14:54:00 UTC' +%s)
             remaining=$((PREFLIGHT_END - $(date -u +%s)))
             (( remaining >= 60 )) || exit 1
-            SALE_TRIAL=preflight timeout -k 5s "${remaining}s" python -u -m vintedwatch.sale_trial
+            CONTINUOUS_SWEEPS=1 SALE_TRIAL=preflight timeout -k 5s "${remaining}s" python -u -m vintedwatch.sale_trial
           elif grep -qx 'sales-5h-3' experiments/render-request.txt; then
             unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
             SALE_TRIAL=5h timeout 301m python -u -m vintedwatch.sale_trial

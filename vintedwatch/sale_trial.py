@@ -206,6 +206,7 @@ def main():
     stats,states=Counter(),Counter()
     book=restore(base)
     preflight=os.getenv('SALE_TRIAL')=='preflight'
+    extended=preflight and os.getenv('CONTINUOUS_SWEEPS')=='1'
     short=preflight or os.getenv('SALE_TRIAL')=='45m'
     probes=deque()
     controls=set()
@@ -218,7 +219,7 @@ def main():
     if stress:
         window,limit=18000,5400
     if preflight:
-        window,limit=min(3180,int(os.environ['PREFLIGHT_END'])-int(base)),954
+        window,limit=int(os.environ['PREFLIGHT_END'])-int(base),2400
         if window<60:
             raise SystemExit('Preflight window closed')
     rescanned=set()
@@ -242,7 +243,7 @@ def main():
         gaps=[gap_metrics(covered[u],end) for u in units]
         data=dict(tracked=len(book.items),clock_age_hours=round((base+end-pts[-1][0])/3600,2),
                   newest_age_minutes=round((base+end-tracker.time_of(max(book.items),pts))/60,1) if book.items else None,
-                  target_sweeps=2 if short else None,retries_pending=len(retry),seconds=round(end,1),requests=issued,stopped=stop,stats=dict(stats),
+                  target_sweeps=2 if short and not extended else None,retries_pending=len(retry),seconds=round(end,1),requests=issued,stopped=stop,stats=dict(stats),
                   bands=len(units),ever_covered=sum(g['polls']>0 for g in gaps),
                   bands_covered_twice=sum(g['polls']>=2 for g in gaps),
                   bands_gap_over_23m=sum(g['over_23m']>0 for g in gaps),
@@ -268,7 +269,7 @@ def main():
             if now<deadline and now>=tick:
                 fast.extend((('all',r,None,None),1) for r in tracker.ROOTS)
                 tick+=FAST
-            if now<deadline and now>=next_full and not full and not active and (not short or stats['sweeps_started']<2):
+            if now<deadline and now>=next_full and not full and not active and (extended or not short or stats['sweeps_started']<2):
                 rescanned.clear()
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1

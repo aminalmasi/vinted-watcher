@@ -186,7 +186,7 @@ def fetch(worker,key,task,root="16",lo=None,hi=None):
     rec = dict(worker=worker,brand=name,page=page)
     start = time.monotonic()
     try:
-        read_timeout=120 if os.getenv('SALE_TRIAL') else 40
+        read_timeout=180 if os.getenv('SALE_TRIAL')=='detail-audit' else 120 if os.getenv('SALE_TRIAL') else 40
         if os.getenv('SALE_END_MONOTONIC'):
             read_timeout=max(1,min(read_timeout,float(os.environ['SALE_END_MONOTONIC'])-start-6))
         r = requests.post(BETA,params={'api_key':key},json={'url':url,'device_type':'desktop',

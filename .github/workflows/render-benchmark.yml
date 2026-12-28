@@ -7,10 +7,10 @@ permissions:
   contents: read
 concurrency:
   group: oracle-render-benchmark
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event.head_commit.message == 'Stop Oracle trial 52320978378' }}
 jobs:
   benchmark:
-    if: github.run_attempt == 1
+    if: github.run_attempt == 1 && github.event.head_commit.message != 'Stop Oracle trial 52320978378'
     runs-on: ubuntu-latest
     timeout-minutes: 315
     steps:

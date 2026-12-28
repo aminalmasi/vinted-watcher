@@ -221,7 +221,7 @@ def fetch(worker,key,task,root="16",lo=None,hi=None):
         if page==0:
             if ids.get('verify_sale'):
                 from .sale_trial import verdict
-                rec['verdict'],rec['photo_urls']=verdict(html,doc['resolved_url'],ids['id'])
+                rec['verdict'],rec['photo_urls']=verdict(html,doc['resolved_url'],ids['id'],rec.setdefault('evidence',{}))
             rec.update(kind='detail',checks=detail(html,ids,doc['resolved_url']))
             return rec, {}
         rows = parse(html) if diag.get('same_path') else {}
@@ -320,4 +320,5 @@ def main():
 
 if __name__=='__main__':
     main()
+
 

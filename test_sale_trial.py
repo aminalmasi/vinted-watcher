@@ -82,6 +82,9 @@ def test_trial():
             assert report['stats']['overnight_live']==8 and report['stats']['fresh_live']==len(s.tracker.ROOTS)
             assert not report['states']
             return
+        if os.getenv('SALE_TRIAL')=='hybrid5h':
+            assert not checks and report['stats']['paid_attempts']==2 and report['states']=={'unknown':1,'likely_sold':1}
+            return
         assert report['states']=={'unknown':1,'likely_sold':1} and checks==[101,101] and report['stats']['retry_completed']==2 and report['stats']['api_5xx']==1 and report['stats']['api_429']==1 and not report['stopped'],report
         assert report['stats']['sold_last_seen_after_23m']==1
         assert calls[0][0]==calls[1][0]==calls[2][0]
@@ -102,3 +105,35 @@ if __name__=='__main__':
 
 
 
+
+def test_residential():
+    from unittest.mock import MagicMock
+    url='https://www.vinted.it/items/12345678-boot'
+    row={'id':12345678,'url':url}
+    proxy='http://gw.dataimpulse.com:823'
+    with patch('requests.Session') as factory:
+        sess=factory.return_value.__enter__.return_value
+        resp=sess.get.return_value.__enter__.return_value
+        resp.status_code=200
+        resp.url=url
+        resp.raw.tell.return_value=85
+        for body,state in [(b'<button>Venduto</button>','likely_sold'),(b'{"item_id":12345678,"can_buy":false,"is_reserved":false}','possible_sale'),(b'<button>Acquista</button>','live')]:
+            resp.iter_content.return_value=[body]
+            assert s.residential(row,proxy)[0]['verdict']==state
+        assert sess.proxies=={'https':proxy} and sess.trust_env is False
+        assert not sess.get.call_args.kwargs['allow_redirects']
+        resp.status_code=407
+        assert s.residential(row,proxy)[0]['stop']
+    def simulated(row,proxy):
+        return dict(kind='detail',body_bytes=10,verdict='unknown' if simulated.first else 'likely_sold'),{}
+    def run(row,proxy):
+        result=simulated(row,proxy)
+        simulated.first=False
+        return result
+    simulated.first=True
+    with patch.dict(os.environ,SALE_TRIAL='hybrid5h',PROXY_URL=proxy),patch.object(s,'residential',side_effect=run) as paid:
+        test_trial()
+        assert paid.call_count==2
+
+if __name__=='__main__':
+    test_residential()

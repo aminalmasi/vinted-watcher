@@ -39,7 +39,7 @@ def test_book():
     assert b.items[100]['miss']==0
     assert s.gap_metrics([10,1400],1500)['over_23m']==1
 
-def test_trial():
+def test_trial(blocked=False):
     n=[0]
     checks=[]
     calls=[]
@@ -75,6 +75,18 @@ def test_trial():
                 return dict(r,kind='api_error',api_http=500,stop=True),{}
         return r,{i:dict(id=i,brand='Gucci',promoted=False,price=25,url='https://www.vinted.it/items/12345678-item') for i in ids}
     with tempfile.TemporaryDirectory() as d,contextlib.chdir(d),patch.object(s,'FAST',15),patch.object(s,'workers',return_value=['1','2','3']),patch.object(s,'fetch',fake),patch.object(s.tracker,'shoe_units',return_value=[('Gucci','16',0,None)]),patch.object(s.tracker,'id_at',return_value=90),patch.object(s.tracker,'time_of',return_value=s.time.time()-3600),patch.object(s.time,'monotonic',elapsed),patch.object(s.time,'sleep',side_effect=lambda n:clock.__setitem__(0,clock[0]+n)),contextlib.redirect_stdout(io.StringIO()):
+        if blocked:
+            try:
+                s.main()
+            except SystemExit as exc:
+                assert 'Residential verification paused' in str(exc)
+            else:
+                raise AssertionError('verification failure hidden')
+            result=json.load(open('sale-summary.json'))
+            assert result['stats']['paid_attempts']==1 and result['seconds']>=17980
+            assert result['stats']['sweeps_finished']>=3
+            assert s.restore(s.time.time()).pending[0][0]==101
+            return
         s.main()
         report=json.load(open('sale-summary.json'))
         if os.getenv('SALE_TRIAL')=='preflight':
@@ -137,3 +149,10 @@ def test_residential():
 
 if __name__=='__main__':
     test_residential()
+
+
+if __name__=='__main__':
+    with patch.dict(os.environ,SALE_TRIAL='hybrid5h',PROXY_URL='http://gw.dataimpulse.com:823'),patch.object(s,'residential',return_value=(dict(kind='residential_http',target_http=403,body_bytes=0,stop=True),{})):
+        test_trial(blocked=True)
+    photo='https://images1.vinted.net/t/abc/test.jpg'
+    assert s.verdict('<button>Venduto</button><meta property="og:image" content="'+photo+'">','https://www.vinted.it/items/12345678-boot',12345678)==('likely_sold',[photo])

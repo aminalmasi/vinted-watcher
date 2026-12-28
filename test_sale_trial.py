@@ -53,6 +53,8 @@ def test_trial():
         r=dict(worker=worker,page=page,kind='parsed')
         if not page:
             assert data['verify_sale']
+            if data.get('source'):
+                return dict(r,kind='detail',verdict='live',photo_urls=[]),{}
             checks.append(data['id'])
             if len(checks)==1:
                 return dict(r,kind='detail',verdict='unknown'),{}
@@ -75,6 +77,11 @@ def test_trial():
     with tempfile.TemporaryDirectory() as d,contextlib.chdir(d),patch.object(s,'FAST',15),patch.object(s,'workers',return_value=['1','2','3']),patch.object(s,'fetch',fake),patch.object(s.tracker,'shoe_units',return_value=[('Gucci','16',0,None)]),patch.object(s.tracker,'id_at',return_value=90),patch.object(s.tracker,'time_of',return_value=s.time.time()-3600),patch.object(s.time,'monotonic',elapsed),patch.object(s.time,'sleep',side_effect=lambda n:clock.__setitem__(0,clock[0]+n)),contextlib.redirect_stdout(io.StringIO()):
         s.main()
         report=json.load(open('sale-summary.json'))
+        if os.getenv('SALE_TRIAL')=='preflight':
+            assert report['stats']['sweeps_finished']==2
+            assert report['stats']['overnight_live']==8 and report['stats']['fresh_live']==len(s.tracker.ROOTS)
+            assert not report['states']
+            return
         assert report['states']=={'unknown':1,'likely_sold':1} and checks==[101,101] and report['stats']['retry_completed']==2 and report['stats']['api_5xx']==1 and report['stats']['api_429']==1 and not report['stopped'],report
         assert report['stats']['sold_last_seen_after_23m']==1
         assert calls[0][0]==calls[1][0]==calls[2][0]
@@ -89,6 +96,9 @@ if __name__=='__main__':
     test_verdict()
     test_book()
     test_trial()
+    with patch.dict(os.environ,SALE_TRIAL='preflight',PREFLIGHT_END=str(int(s.time.time())+3600)):
+        test_trial()
+
 
 
 

@@ -7,10 +7,10 @@ permissions:
   contents: read
 concurrency:
   group: oracle-render-benchmark
-  cancel-in-progress: ${{ github.event.head_commit.message == 'Stop Oracle trial 52320978378' }}
+  cancel-in-progress: false
 jobs:
   benchmark:
-    if: github.run_attempt == 1 && github.event.head_commit.message != 'Stop Oracle trial 52320978378'
+    if: github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 315
     steps:
@@ -27,6 +27,7 @@ jobs:
       - name: Bounded Oracle discovery and sale trial
         timeout-minutes: 305
         env:
+          PROXY_URL: ${{ github.event.head_commit.message == 'Launch final five-hour DataImpulse candidate test' && secrets.PROXY_URL || '' }}
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
           PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
@@ -34,7 +35,10 @@ jobs:
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
         run: |
-          if grep -qx 'preflight-20261228' experiments/render-request.txt; then
+          if grep -qx 'hybrid-5h-3' experiments/render-request.txt; then
+            unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
+            SALE_TRIAL=hybrid5h timeout 301m python -u -m vintedwatch.sale_trial
+          elif grep -qx 'preflight-20261228' experiments/render-request.txt; then
             unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
             export PREFLIGHT_END=$(date -u -d '2026-12-28 14:54:00 UTC' +%s)
             remaining=$((PREFLIGHT_END - $(date -u +%s)))

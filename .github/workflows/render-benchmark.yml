@@ -12,7 +12,7 @@ jobs:
   benchmark:
     if: github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 130
+    timeout-minutes: 315
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,7 +25,7 @@ jobs:
       - run: python test_adaptive_probe.py
       - run: python test_sale_trial.py
       - name: Bounded Oracle discovery and sale trial
-        timeout-minutes: 123
+        timeout-minutes: 305
         env:
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
@@ -34,7 +34,10 @@ jobs:
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
         run: |
-          if grep -qx 'sales-45m-3' experiments/render-request.txt; then
+          if grep -qx 'sales-5h-3' experiments/render-request.txt; then
+            unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
+            SALE_TRIAL=5h timeout 301m python -u -m vintedwatch.sale_trial
+          elif grep -qx 'sales-45m-3' experiments/render-request.txt; then
             unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
             export SALE_TRIAL=45m
             timeout 45m python -u -m vintedwatch.sale_trial
@@ -56,4 +59,5 @@ jobs:
             sale-events.jsonl
             sale-pages.jsonl
           retention-days: 3
+
 

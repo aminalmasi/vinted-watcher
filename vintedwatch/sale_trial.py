@@ -190,7 +190,61 @@ def cooldown(rec,streak):
     return 30 if rec['kind'] in RETRY and rec['kind']!='no_cards' else 0
 
 
+def residential(row,proxy):
+    import requests
+    start=time.monotonic()
+    iid=row['id']
+    rec=dict(worker=4,provider='DataImpulse',page=0,id=iid,kind='detail',verdict='unknown',body_bytes=0)
+    try:
+        if not re.fullmatch(r'https://www\.vinted\.it/items/'+str(iid)+r'(?:-[^/?#]+)?(?:\?[^#]*)?',row['url']):
+            rec['verdict']='identity_unknown'
+            return rec,{}
+        with requests.Session() as session:
+            session.trust_env=False
+            session.proxies={'https':proxy}
+            with session.get(row['url'].split('?')[0],headers={'User-Agent':tracker.UA,'Accept-Language':'it-IT,it;q=0.9'},timeout=(6,25),allow_redirects=False,stream=True) as resp:
+                rec['target_http']=resp.status_code
+                if resp.status_code in (404,410):
+                    rec['verdict']='removed'
+                    return rec,{}
+                if resp.status_code!=200:
+                    rec.update(kind='residential_http',stop=resp.status_code in (401,403,407,429))
+                    return rec,{}
+                buf=bytearray()
+                for chunk in resp.iter_content(65536):
+                    rec['body_bytes']=resp.raw.tell()
+                    buf.extend(chunk)
+                    if len(buf)>6000000:
+                        rec['kind']='oversize_detail'
+                        return rec,{}
+                html=buf.decode('utf8','replace')
+                evidence={}
+                state,photos=verdict(html,resp.url,iid,evidence)
+                rec.update(verdict=state,evidence=evidence,photo_urls=photos)
+                # Compare original heuristic separately from explicit sold evidence.
+                body=html.replace(chr(92)+'"', '"')
+                reserved=set(re.findall(r'"is_reserved"\s*:\s*(true|false)',body))
+                rec['legacy_match']=bool(state=='unknown' and evidence.get('matched_id') and
+                    evidence['item_ids']==1 and evidence['page_can_buy']==['false'] and
+                    reserved=={'false'} and not evidence['in_stock'] and
+                    not re.search(r'"(?:is_hidden|is_deleted)"\s*:\s*true|"is_sold"\s*:\s*false',body))
+                if rec['legacy_match']:
+                    rec.update(verdict='possible_sale',photo_urls=tracker.page_extra(html).get('photos') or [])
+    except Exception as exc:
+        rec.update(kind='residential_error',error=type(exc).__name__,verdict='unknown')
+    finally:
+        rec['seconds']=round(time.monotonic()-start,2)
+    return rec,{}
+
+
 def main():
+    paid=os.getenv('SALE_TRIAL')=='hybrid5h'
+    proxy=os.getenv('PROXY_URL','').strip()
+    if paid:
+        parsed=urlsplit(proxy)
+        if parsed.scheme not in ('http','https') or not (parsed.hostname or '').endswith('.dataimpulse.com'):
+            raise SystemExit('Missing or unsupported DataImpulse PROXY_URL')
+    bad_paid=0
     keys=workers()[:3]
     brands=json.loads(Path(tracker.SHOE_BRANDS).read_text())
     brands['Miu Miu / Maison Margiela / Ferragamo']=[1745,639289,9137093]
@@ -215,7 +269,7 @@ def main():
             probes.append(dict.fromkeys(('title','brand','condition','size','price','thumbnail')) |
                           dict(id=listing_id(url),url=url,verify_sale=True,source='overnight'))
     window,limit=(2700,810) if short else (WINDOW,LIMIT)
-    stress=os.getenv('SALE_TRIAL')=='5h'
+    stress=paid or os.getenv('SALE_TRIAL')=='5h'
     if stress:
         window,limit=18000,5400
     if preflight:
@@ -227,7 +281,7 @@ def main():
     if short or stress:
         os.environ['SALE_END_MONOTONIC']=str(start+window-10)
     ready=[0]*3
-    streak=[0]*3
+    streak=[0]*4
     fast,full,retry=deque(),deque(),deque()
     active={}
     jobs={}
@@ -263,7 +317,7 @@ def main():
         jobs[f]=(worker,lane,u,page,attempt,record,elapsed())
         issued+=1
 
-    with ThreadPoolExecutor(3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
+    with ThreadPoolExecutor(4 if paid else 3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
         while jobs or (not stop and issued<limit and elapsed()<deadline):
             now=elapsed()
             if now<deadline and now>=tick:
@@ -274,6 +328,21 @@ def main():
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1
                 next_full=now+SWEEP
+            if paid and not stop and now<deadline and issued<limit and not any(a[1]=='verify' for a in jobs.values()):
+                while book.pending:
+                    iid,last=book.pending.popleft()
+                    v=book.items.get(iid)
+                    if not v or v['last']!=last or v['miss']<2:
+                        continue
+                    if stats['paid_attempts']>=300:
+                        book.pending.appendleft((iid,last))
+                        stop=True
+                        break
+                    v['checked']=now
+                    stats['paid_attempts']+=1
+                    jobs[pool.submit(residential,v['row'],proxy)]=(3,'verify',v['unit'],0,0,v['row'],now)
+                    issued+=1
+                    break
             while idle and not stop and issued<limit and elapsed()<deadline:
                 idle.sort(key=lambda w:ready[w],reverse=True)
                 if ready[idle[-1]]>elapsed():
@@ -288,7 +357,7 @@ def main():
                 elif fast:
                     u,page=fast.popleft()
                     push(idle.pop(), 'fast',u,page,0)
-                elif book.pending and not any(args[1]=='verify' for args in jobs.values()):
+                elif not paid and book.pending and not any(args[1]=='verify' for args in jobs.values()):
                     iid,last=book.pending.popleft()
                     v=book.items.get(iid)
                     if not v or v['last']!=last or v['miss']<2:
@@ -313,7 +382,7 @@ def main():
             done,_=wait(jobs,timeout=1,return_when=FIRST_COMPLETED)
             for future in done:
                 worker,lane,u,page,attempt,record,sent=jobs.pop(future)
-                idle.append(worker)
+                if worker!=3: idle.append(worker)
                 rec,rows=future.result()
                 now=elapsed()
                 limited=rec.get('api_http')==429
@@ -323,8 +392,13 @@ def main():
                     rec['stop']=False
                     pause=30*(attempt+1)
                     stats['api_5xx']+=1
-                streak[worker]=streak[worker]+1 if limited else 0
-                ready[worker]=now+pause
+                if worker!=3: streak[worker]=streak[worker]+1 if limited else 0
+                if worker!=3:
+                    ready[worker]=now+pause
+                else:
+                    stats['paid_body_bytes']+=rec['body_bytes']
+                    bad_paid=bad_paid+1 if rec['kind']!='detail' else 0
+                    stop |= bad_paid>=3
                 if pause:
                     rec['cooldown_seconds']=pause
                     stats['cooldowns']+=1
@@ -337,6 +411,7 @@ def main():
                 rec.update(lane=lane,root=u[1],low=u[2],high=u[3],sent=round(sent,2),attempt=attempt)
                 incomplete=lane!='verify' and (rec.get('partial_parse') or len(rows)>96)
                 transient=server_error or limited or incomplete or rec['kind'] in RETRY or rec.get('target_http') in (500,502,503,504)
+                if worker==3: transient=False
                 failures=failures+1 if transient and not pause and not incomplete else 0
                 stop |= failures>=6
                 if lane=='verify' and rec.get('evidence',{}).get('page_can_buy')==['false']:
@@ -370,6 +445,8 @@ def main():
                                verified_age_min=round(high/60,1),brand=record['brand'])
                     event['evidence']=rec.get('evidence',{})
                     event['request_kind']=rec['kind']
+                    if status=='possible_sale':
+                        event.update(photos=rec.pop('photo_urls',[]),listing=record)
                     if status=='likely_sold':
                         event.update(photos=rec.pop('photo_urls',[]),listing=record)
                         stats['sold_estimated_72h']+=int(0<=low<=high<=72*3600)
@@ -451,6 +528,7 @@ def main():
 
 if __name__=='__main__':
     main()
+
 
 
 

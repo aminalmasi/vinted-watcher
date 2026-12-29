@@ -1,2 +1,2 @@
-compare-checks
+paired-items
 historical-18-v1

@@ -27,7 +27,7 @@ jobs:
       - name: Bounded Oracle discovery and sale trial
         timeout-minutes: 305
         env:
-          PROXY_URL: ${{ (github.event.head_commit.message == 'Test pipeline stages separately' || github.event.head_commit.message == 'Launch final five-hour DataImpulse candidate test') && secrets.PROXY_URL || '' }}
+          PROXY_URL: ${{ (github.event.head_commit.message == 'Compare four item checks on 18 historical listings' || github.event.head_commit.message == 'Test pipeline stages separately' || github.event.head_commit.message == 'Launch final five-hour DataImpulse candidate test') && secrets.PROXY_URL || '' }}
           PROXYRACK_KEY_1: ${{ secrets.PROXYRACK_KEY_1 }}
           PROXYRACK_KEY_2: ${{ secrets.PROXYRACK_KEY_2 }}
           PROXYRACK_KEY_3: ${{ secrets.PROXYRACK_KEY_3 }}
@@ -35,7 +35,10 @@ jobs:
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
         run: |
-          if grep -qx 'detail-audit' experiments/render-request.txt; then
+          if grep -qx 'compare-checks' experiments/render-request.txt; then
+            unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
+            timeout 95m python -u -m vintedwatch.compare_checks
+          elif grep -qx 'detail-audit' experiments/render-request.txt; then
             unset PROXY_URL PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
             SALE_TRIAL=detail-audit timeout 25m python -u -m vintedwatch.detail_audit
           elif grep -qx 'stage-tests' experiments/render-request.txt; then

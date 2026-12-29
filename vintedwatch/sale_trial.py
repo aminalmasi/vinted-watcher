@@ -293,7 +293,76 @@ def diagnose():
     if not fresh:
         raise SystemExit('No fresh control')
 
+class DirectCheck:
+    """One sequential direct verifier, isolated from catalog workers."""
+    def __init__(self):
+        import requests
+        self.session=requests.Session()
+        self.session.trust_env=False
+        self.session.headers.update({'User-Agent':tracker.UA,'Accept-Language':'it-IT,it;q=0.9'})
+
+    def __call__(self,row,unused=None):
+        from .oracle_diagnostic import refused, describe
+        from unittest.mock import patch
+        started=time.monotonic()
+        iid,url=row['id'],row['url']
+        rec=dict(worker=4,provider='direct',id=iid,kind='direct_error',
+                 verdict='unknown',body_bytes=0)
+        try:
+            if not url.startswith('https://www.vinted.it/items/') or listing_id(url)!=iid:
+                rec['verdict']='identity_unknown'
+                return rec,{}
+            with self.session.get(url,timeout=(6,30),allow_redirects=False,stream=True) as r:
+                rec['target_http']=r.status_code
+                if r.status_code in (401,403,407,429) or r.headers.get('cf-mitigated')=='challenge':
+                    rec.update(stop=True,kind='direct_refused')
+                    return rec,{}
+                if r.status_code in (404,410):
+                    rec.update(kind='detail',verdict='unavailable')
+                    return rec,{}
+                if r.status_code!=200:
+                    return rec,{}
+                data=bytearray()
+                for chunk in r.iter_content(65536):
+                    data.extend(chunk)
+                    if len(data)>6000000:
+                        return rec,{}
+                rec['body_bytes']=r.raw.tell()
+                r._content=bytes(data)
+                if refused(describe(r)):
+                    rec.update(stop=True,kind='direct_refused')
+                    return rec,{}
+                ev={}
+                strict,photos=verdict(r.text,r.url,iid,ev)
+                with patch.object(tracker,'get',return_value=r):
+                    legacy,det=tracker.check_state(None,iid,'')
+                rec.update(kind='detail',legacy=legacy,strict=strict,evidence=ev)
+                if not ev.get('matched_id') or ev.get('item_ids')!=1:
+                    rec['verdict']='identity_unknown'
+                elif strict=='conflict' or any('true' in ev['flags'][k] for k in ('is_deleted','is_hidden')):
+                    rec['verdict']='conflict'
+                elif strict=='reserved' or legacy=='reserved':
+                    rec['verdict']='reserved'
+                elif strict=='live' or legacy=='live':
+                    rec['verdict']='live' if legacy!='sold' and strict!='likely_sold' else 'conflict'
+                elif strict=='likely_sold':
+                    rec.update(verdict=strict,photo_urls=photos or det.get('extra',{}).get('photos',[]))
+                elif (legacy=='sold' and ev['page_can_buy']==['false'] and not ev['in_stock']
+                      and 'false' not in ev['flags']['is_sold']):
+                    rec.update(verdict='possible_sale',photo_urls=det.get('extra',{}).get('photos',[]))
+            return rec,{}
+        except Exception as exc:
+            rec['error']=type(exc).__name__
+            return rec,{}
+        finally:
+            rec['seconds']=round(time.monotonic()-started,2)
+
+
 def main():
+    direct=os.getenv('SALE_TRIAL')=='direct5h'
+    next_check=0
+    verifier=DirectCheck() if direct else residential
+    prefix='direct' if direct else 'paid'
     paid=os.getenv('SALE_TRIAL')=='hybrid5h'
     proxy=os.getenv('PROXY_URL','').strip()
     if paid:
@@ -326,7 +395,7 @@ def main():
             probes.append(dict.fromkeys(('title','brand','condition','size','price','thumbnail')) |
                           dict(id=listing_id(url),url=url,verify_sale=True,source='overnight'))
     window,limit=(2700,810) if short else (WINDOW,LIMIT)
-    stress=paid or os.getenv('SALE_TRIAL')=='5h'
+    stress=direct or paid or os.getenv('SALE_TRIAL')=='5h'
     if stress:
         window,limit=18000,5400
     if preflight:
@@ -363,6 +432,18 @@ def main():
                   tracking=dict(book.stats),states=dict(states),pending=len(book.pending),
                   eligible_pending=sum(v['queued'] for v in book.items.values() if v.get('queued')),
                   currently_unmapped=sum(v['unit'] is None for v in book.items.values()))
+        if direct:
+            import csv
+            data['verification']='direct'
+            with open('manual-review.csv','w',newline='') as dest:
+                writer=csv.writer(dest)
+                writer.writerow(['id','url','observed_status','notes'])
+                unique=set()
+                for line in Path('sale-events.jsonl').read_text().splitlines():
+                    e=json.loads(line)
+                    if e['id'] not in unique:
+                        writer.writerow([e['id'],'https://www.vinted.it/items/'+str(e['id']) if listing_id(e['url'])!=e['id'] else e['url'],'',''])
+                        unique.add(e['id'])
         Path('sale-summary.json').write_text(json.dumps(data,indent=2))
         print('sale_summary',json.dumps(data),flush=True)
 
@@ -374,7 +455,7 @@ def main():
         jobs[f]=(worker,lane,u,page,attempt,record,elapsed())
         issued+=1
 
-    with ThreadPoolExecutor(4 if paid else 3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
+    with ThreadPoolExecutor(4 if paid or direct else 3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
         while jobs or (not stop and issued<limit and elapsed()<deadline):
             now=elapsed()
             if now<deadline and now>=tick:
@@ -385,20 +466,20 @@ def main():
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1
                 next_full=now+SWEEP
-            if paid and not paid_disabled and not stop and now<deadline and issued<limit and not any(a[1]=='verify' for a in jobs.values()):
+            if (paid or direct) and now>=next_check and not paid_disabled and not stop and now<deadline and issued<limit and not any(a[1]=='verify' for a in jobs.values()):
                 while book.pending:
                     iid,last=book.pending.popleft()
                     v=book.items.get(iid)
                     if not v or v['last']!=last or v['miss']<2:
                         continue
-                    if stats['paid_attempts']>=300:
+                    if not direct and stats['paid_attempts']>=300:
                         book.pending.appendleft((iid,last))
                         paid_disabled=True
                         stats["paid_cap"]=1
                         break
                     v['checked']=now
-                    stats['paid_attempts']+=1
-                    jobs[pool.submit(residential,v['row'],proxy)]=(3,'verify',v['unit'],0,0,v['row'],now)
+                    stats[prefix+'_attempts']+=1
+                    jobs[pool.submit(verifier,v['row'],proxy)]=(3,'verify',v['unit'],0,0,v['row'],now)
                     issued+=1
                     break
             while idle and not stop and issued<limit and elapsed()<deadline:
@@ -415,7 +496,7 @@ def main():
                 elif fast:
                     u,page=fast.popleft()
                     push(idle.pop(), 'fast',u,page,0)
-                elif not paid and book.pending and not any(args[1]=='verify' for args in jobs.values()):
+                elif not (paid or direct) and book.pending and not any(args[1]=='verify' for args in jobs.values()):
                     iid,last=book.pending.popleft()
                     v=book.items.get(iid)
                     if not v or v['last']!=last or v['miss']<2:
@@ -454,11 +535,12 @@ def main():
                 if worker!=3:
                     ready[worker]=now+pause
                 else:
-                    stats['paid_body_bytes']+=rec['body_bytes']
+                    next_check=now+(2.5 if rec['kind']=='detail' else 30) if direct else now
+                    stats[prefix+'_body_bytes']+=rec['body_bytes']
                     bad_paid=bad_paid+1 if rec['kind']!='detail' else 0
                     if rec.get('stop') or bad_paid>=3:
                         paid_disabled=True
-                        stats['paid_disabled']=1
+                        stats[prefix+'_disabled']=1
                         rec['verification_paused']=True
                         rec['stop']=False
                 if pause:
@@ -507,9 +589,14 @@ def main():
                                verified_age_min=round(high/60,1),brand=record['brand'])
                     event['evidence']=rec.get('evidence',{})
                     event['request_kind']=rec['kind']
+                    if direct:
+                        event.update(url=record['url'],legacy=rec.get('legacy'),strict=rec.get('strict'),http=rec.get('target_http'))
+                        stats['direct_http_'+str(rec.get('target_http'))]+=1
                     if 'display_age_min' in event['evidence']:
                         event['id_age_minus_display_min']=round(high/60-event['evidence']['display_age_min'],1)
                     if status=='possible_sale':
+                        stats['possible_sale_photos']+=len(rec.get('photo_urls',[]))
+                        stats['possible_estimated_72h']+=int(0<=low<=high<=72*3600)
                         event.update(photos=rec.pop('photo_urls',[]),listing=record)
                     if status=='likely_sold':
                         event.update(photos=rec.pop('photo_urls',[]),listing=record)
@@ -525,6 +612,8 @@ def main():
                     elif paid_disabled:
                         v['queued']=True
                         book.pending.append((i,v['last']))
+                    elif direct and status=='possible_sale':
+                        pass  # Keep open so reappearances can invalidate the prediction.
                     elif v.get('rechecks',0)<1:
                         # Allow one more check only after another covered miss.
                         v['rechecks']=1
@@ -587,7 +676,7 @@ def main():
                     report()
     report()
     if paid_disabled:
-        raise SystemExit('Residential verification paused, see saved candidate queue')
+        raise SystemExit(('Direct' if direct else 'Residential')+' verification paused, see saved candidate queue')
     if stress and (stats['sweeps_finished']<3 or elapsed()<deadline):
         raise SystemExit('Stress trial incomplete')
     if short and stats['sweeps_finished']<2:

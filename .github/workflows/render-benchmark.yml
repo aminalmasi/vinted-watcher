@@ -35,7 +35,10 @@ jobs:
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
         run: |
-          if grep -qx 'paired-items' experiments/render-request.txt; then
+          if grep -qx 'direct-5h-3' experiments/render-request.txt; then
+            unset PROXY_URL PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
+            SALE_TRIAL=direct5h timeout 302m python -u -m vintedwatch.sale_trial
+          elif grep -qx 'paired-items' experiments/render-request.txt; then
             unset PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
             ITEM_COMPARISON=paired timeout 48m python -u -m vintedwatch.compare_checks
           elif grep -qx 'compare-checks' experiments/render-request.txt; then
@@ -76,6 +79,7 @@ jobs:
             render-report.jsonl
             render-summary.json
             sale-state.json
+            manual-review.csv
             sale-summary.json
             sale-events.jsonl
             sale-pages.jsonl

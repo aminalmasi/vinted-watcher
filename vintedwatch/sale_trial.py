@@ -128,6 +128,8 @@ class Book:
         self.items={}
         self.pending=deque()
         self.candidates=set()
+        self.review={}
+        self.anchors=[]
         self.returned=set()
         self.closed=set()
         self.stats=Counter()
@@ -162,6 +164,7 @@ class Book:
             if v['miss']>=2 and v['checked']<v['first_miss'] and not v.get('queued'):
                 self.pending.append((i,v['last']))
                 self.candidates.add(i)
+                self.review.setdefault(i,dict(url=v['row'].get('url'),first_eligible=ended))
                 v['queued']=True
 
 
@@ -173,7 +176,7 @@ def gap_metrics(values,end):
 
 def checkpoint(book,base):
     tmp=Path('sale-state.tmp')
-    tmp.write_text(json.dumps(dict(base=base,items=book.items,closed=sorted(book.closed))))
+    tmp.write_text(json.dumps(dict(base=base,items=book.items,closed=sorted(book.closed),review=book.review,returned=sorted(book.returned),anchors=book.anchors)))
     tmp.replace('sale-state.json')
 
 
@@ -184,6 +187,12 @@ def restore(base):
         return book
     data=json.loads(path.read_text())
     shift=data['base']-base
+    book.anchors=data.get('anchors',[])
+    book.review={int(i):r for i,r in data.get('review',{}).items()}
+    for entry in book.review.values():
+        entry['first_eligible']+=shift
+    book.candidates.update(book.review)
+    book.returned.update(data.get('returned',[]))
     book.closed.update(data['closed'])
     for key,v in data['items'].items():
         i=int(key)
@@ -195,6 +204,7 @@ def restore(base):
         if v.get('queued'):
             book.pending.append((i,v['last']))
             book.candidates.add(i)
+            book.review.setdefault(i,dict(url=v["row"].get("url"),first_eligible=v["last"]))
         book.items[i]=v
     return book
 
@@ -293,6 +303,37 @@ def diagnose():
     if not fresh:
         raise SystemExit('No fresh control')
 
+def export_review(book):
+    import csv
+    path=Path('manual-review.tmp')
+    with path.open('w',newline='') as f:
+        writer=csv.writer(f)
+        writer.writerow(['id','url','observed_status','notes','pending','reappeared','last_http','last_verdict'])
+        for i,row in book.review.items():
+            url=row.get('url') or ''
+            if not url.startswith('https://www.vinted.it/items/') or listing_id(url)!=i:
+                url='https://www.vinted.it/items/'+str(i)
+            writer.writerow([i,url,'','',bool(book.items.get(i,{}).get('queued')),
+                             i in book.returned,row.get('http'),row.get('status')])
+    path.replace('manual-review.csv')
+
+
+def age_window(i,pts,base,v,now,ev):
+    # Relative display ages are rounded down; retain the full uncertainty interval.
+    raw=tracker.time_of(i,pts)
+    since_seen=now-v['last']
+    width={'minute':60,'hour':3600,'day':86400}.get(ev.get('display_precision'))
+    if width and 'display_age_min' in ev:
+        youngest=ev['display_age_min']*60
+        oldest=youngest+width
+        if oldest<since_seen:
+            return None,None,'display_conflict'
+        return max(0,youngest-since_seen),oldest,'display_range'
+    if raw is None or raw>base+v['last'] or i>pts[-1][1]:
+        return None,None,'uncalibrated'
+    return base+v['last']-raw,base+now-raw,'id_estimate'
+
+
 class DirectCheck:
     """One sequential direct verifier, isolated from catalog workers."""
     def __init__(self):
@@ -315,7 +356,9 @@ class DirectCheck:
             with self.session.get(url,timeout=(6,30),allow_redirects=False,stream=True) as r:
                 rec['target_http']=r.status_code
                 if r.status_code in (401,403,407,429) or r.headers.get('cf-mitigated')=='challenge':
-                    rec.update(stop=True,kind='direct_refused')
+                    rec.update(stop=True,kind='direct_refused',
+                               challenge=r.headers.get('cf-mitigated')=='challenge',
+                               retry_after_seconds=int(r.headers['Retry-After']) if r.headers.get('Retry-After','').isdigit() else None)
                     return rec,{}
                 if r.status_code in (404,410):
                     rec.update(kind='detail',verdict='unavailable')
@@ -327,7 +370,7 @@ class DirectCheck:
                     data.extend(chunk)
                     if len(data)>6000000:
                         return rec,{}
-                rec['body_bytes']=r.raw.tell()
+                rec['body_bytes']=len(data)
                 r._content=bytes(data)
                 if refused(describe(r)):
                     rec.update(stop=True,kind='direct_refused')
@@ -385,6 +428,10 @@ def main():
     print('sale_trial_v2',len(keys),'workers',len(units),'bands','clock_age_hours',round((base-pts[-1][0])/3600,1),flush=True)
     stats,states=Counter(),Counter()
     book=restore(base)
+    if direct:
+        for t,i in book.anchors:
+            if t>pts[-1][0] and i>pts[-1][1]:
+                pts.append((t,i))
     preflight=os.getenv('SALE_TRIAL')=='preflight'
     extended=preflight and os.getenv('CONTINUOUS_SWEEPS')=='1'
     short=preflight or os.getenv('SALE_TRIAL')=='45m'
@@ -433,17 +480,11 @@ def main():
                   eligible_pending=sum(v['queued'] for v in book.items.values() if v.get('queued')),
                   currently_unmapped=sum(v['unit'] is None for v in book.items.values()))
         if direct:
-            import csv
-            data['verification']='direct'
-            with open('manual-review.csv','w',newline='') as dest:
-                writer=csv.writer(dest)
-                writer.writerow(['id','url','observed_status','notes'])
-                unique=set()
-                for line in Path('sale-events.jsonl').read_text().splitlines():
-                    e=json.loads(line)
-                    if e['id'] not in unique:
-                        writer.writerow([e['id'],'https://www.vinted.it/items/'+str(e['id']) if listing_id(e['url'])!=e['id'] else e['url'],'',''])
-                        unique.add(e['id'])
+            data.update(verification='direct',verification_paused=paid_disabled,
+                        review_rows=len(book.review),clock_samples=len(book.anchors))
+            if data['newest_age_minutes'] is not None and (data['newest_age_minutes']<0 or max(book.items)>pts[-1][1]):
+                data['newest_age_minutes']=None
+            export_review(book)
         Path('sale-summary.json').write_text(json.dumps(data,indent=2))
         print('sale_summary',json.dumps(data),flush=True)
 
@@ -567,6 +608,11 @@ def main():
                     continue
                 if attempt:
                     stats['retry_failed' if transient or rec['kind'] not in ('parsed','detail') else 'retry_completed']+=1
+                if direct and lane=='fast' and rows and not incomplete:
+                    top=max((i for i,r in rows.items() if not r.get('promoted')),default=0)
+                    if top>pts[-1][1] and base+now>pts[-1][0]:
+                        pts.append((base+now,top))
+                        book.anchors.append(pts[-1])
                 floor=tracker.id_at(base+now-72*3600,pts)
                 grace=tracker.id_at(base+now-84*3600,pts)
                 if lane=='probe':
@@ -577,6 +623,11 @@ def main():
                     i=record['id']
                     v=book.items.get(i)
                     status=rec.get('verdict','removed' if rec.get('target_http') in (404,410) else 'unknown')
+                    if direct:
+                        book.review[i].update(http=rec.get('target_http'),status=status)
+                        print('direct_check',i,status,rec.get('target_http'),flush=True)
+                        if paid_disabled:
+                            print('::warning::Direct verification paused. Pending IDs remain in manual-review.csv.',flush=True)
                     if not v or v['row'] is not record:
                         stats['stale_check']+=1
                         continue
@@ -594,6 +645,18 @@ def main():
                         stats['direct_http_'+str(rec.get('target_http'))]+=1
                     if 'display_age_min' in event['evidence']:
                         event['id_age_minus_display_min']=round(high/60-event['evidence']['display_age_min'],1)
+                    if direct:
+                        low,high,source=age_window(i,pts,base,v,now,event['evidence'])
+                        event['age_source']=source
+                        stats[source]+=1
+                        if source!='id_estimate':
+                            for k in ('last_seen_age_min','first_missing_age_min','verified_age_min'):
+                                event[k]=None
+                            if low is not None:
+                                event.update(last_seen_min_age_bound=round(low/60,1),
+                                             verified_max_age_bound=round(high/60,1))
+                        if low is None:
+                            low,high=-1,-1
                     if status=='possible_sale':
                         stats['possible_sale_photos']+=len(rec.get('photo_urls',[]))
                         stats['possible_estimated_72h']+=int(0<=low<=high<=72*3600)
@@ -609,6 +672,10 @@ def main():
                         del book.items[i]
                     elif status in ('live','reserved'):
                         v.update(miss=0,last=now)
+                    elif direct and rec['kind']=='direct_error' and not paid_disabled and not v.get('transport_retry'):
+                        v.update(queued=True,transport_retry=True)
+                        book.pending.append((i,v['last']))
+                        stats['direct_retry_queued']+=1
                     elif paid_disabled:
                         v['queued']=True
                         book.pending.append((i,v['last']))

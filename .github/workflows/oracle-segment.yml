@@ -1,0 +1,60 @@
+name: Oracle checkpoint segment
+on:
+  workflow_call:
+    inputs:
+      segment:
+        required: true
+        type: number
+    secrets:
+      KEY1:
+        required: true
+      KEY2:
+        required: true
+      KEY3:
+        required: true
+permissions:
+  contents: read
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 315
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: grep -qx 'direct-day-3' experiments/day-request.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet -r requirements.txt beautifulsoup4
+      - run: python test_sale_trial.py
+      - id: prior
+        if: inputs.segment > 1
+        run: echo "number=$((${{ inputs.segment }} - 1))" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: inputs.segment > 1
+        with:
+          name: day-${{ steps.prior.outputs.number }}
+          path: prior
+      - if: inputs.segment > 1
+        run: cp prior/sale-state.json prior/sale-summary.json .
+      - id: trial
+        name: Run direct verification
+        env:
+          DIRECT_SEGMENT: ${{ inputs.segment }}
+          SALE_TRIAL: direct5h
+          PROXYRACK_KEY_1: ${{ secrets.KEY1 }}
+          PROXYRACK_KEY_2: ${{ secrets.KEY2 }}
+          PROXYRACK_KEY_3: ${{ secrets.KEY3 }}
+        run: timeout 302m python -u -m vintedwatch.sale_trial
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.trial.outcome != 'skipped'
+        with:
+          name: day-${{ inputs.segment }}
+          retention-days: 3
+          path: |
+            sale-state.json
+            sale-summary.json
+            sale-events.jsonl
+            sale-pages.jsonl
+            manual-review.csv

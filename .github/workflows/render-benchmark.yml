@@ -35,7 +35,10 @@ jobs:
           PROXYRACK_KEY_5: ${{ secrets.PROXYRACK_KEY_5 }}
           PROXYRACK_KEY_6: ${{ secrets.PROXYRACK_KEY_6 }}
         run: |
-          if grep -qx 'direct-5h-3' experiments/render-request.txt; then
+          if grep -qx 'discovery-abc' experiments/render-request.txt; then
+            unset PROXY_URL PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
+            SALE_TRIAL=discovery timeout 123m python -u -m vintedwatch.discovery_audit
+          elif grep -qx 'direct-5h-3' experiments/render-request.txt; then
             unset PROXY_URL PROXYRACK_KEY_4 PROXYRACK_KEY_5 PROXYRACK_KEY_6
             SALE_TRIAL=direct5h timeout 302m python -u -m vintedwatch.sale_trial
           elif grep -qx 'paired-items' experiments/render-request.txt; then
@@ -76,6 +79,7 @@ jobs:
         with:
           name: rendered-catalog-metrics
           path: |
+            discovery-*.json*
             render-report.jsonl
             render-summary.json
             sale-state.json

@@ -427,7 +427,17 @@ def main():
     elapsed=lambda:time.monotonic()-start
     print('sale_trial_v2',len(keys),'workers',len(units),'bands','clock_age_hours',round((base-pts[-1][0])/3600,1),flush=True)
     stats,states=Counter(),Counter()
+    segment=int(os.getenv('DIRECT_SEGMENT','0')) if direct else 0
+    if segment>1 and not Path('sale-state.json').exists():
+        raise SystemExit('Missing handoff checkpoint')
     book=restore(base)
+    if segment>1:
+        previous=json.loads(Path('sale-summary.json').read_text())
+        if previous.get('segment')!=segment-1 or previous.get('verification_paused') or previous.get('stopped'):
+            raise SystemExit('Invalid or paused previous segment')
+        stats['handoff_gap_seconds']=round(base-previous['checkpoint_epoch'],2)
+        stats['restored_candidates']=len(book.candidates)
+        stats['restored_pending']=len(book.pending)
     if direct:
         for t,i in book.anchors:
             if t>pts[-1][0] and i>pts[-1][1]:
@@ -444,7 +454,7 @@ def main():
     window,limit=(2700,810) if short else (WINDOW,LIMIT)
     stress=direct or paid or os.getenv('SALE_TRIAL')=='5h'
     if stress:
-        window,limit=18000,5400
+        window,limit=(14400,4320) if segment==5 else (18000,5400)
     if preflight:
         window,limit=int(os.environ['PREFLIGHT_END'])-int(base),2400
         if window<60:
@@ -480,7 +490,7 @@ def main():
                   eligible_pending=sum(v['queued'] for v in book.items.values() if v.get('queued')),
                   currently_unmapped=sum(v['unit'] is None for v in book.items.values()))
         if direct:
-            data.update(verification='direct',verification_paused=paid_disabled,
+            data.update(segment=segment,checkpoint_epoch=base+end,verification='direct',verification_paused=paid_disabled,
                         review_rows=len(book.review),clock_samples=len(book.anchors))
             if data['newest_age_minutes'] is not None and (data['newest_age_minutes']<0 or max(book.items)>pts[-1][1]):
                 data['newest_age_minutes']=None

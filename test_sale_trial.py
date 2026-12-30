@@ -162,3 +162,38 @@ if __name__=='__main__':
     ev={}
     assert s.verdict('<span itemprop="upload_date">3 ore fa</span>','https://www.vinted.it/items/12345678-boot',12345678,ev)[0]=='unknown'
     assert ev['display_age_min']==180 and ev['display_precision']=='hour'
+
+def test_direct_review():
+    import csv
+    from unittest.mock import MagicMock
+    b=s.Book()
+    for i in (101,102):
+        b.see(dict(id=i,url=f'https://www.vinted.it/items/{i}-shoe'),('G','16',0,None),1)
+    for n in (2,4):
+        b.finish(('G','16',0,None),n,n+1,True,set(),0)
+    b.see(dict(id=101),None,6)
+    b.anchors=[(100,101)]
+    with tempfile.TemporaryDirectory() as d,contextlib.chdir(d):
+        s.checkpoint(b,100)
+        restored=s.restore(110)
+        s.export_review(restored)
+        with open('manual-review.csv') as f:
+            rows={int(r['id']):r for r in csv.DictReader(f)}
+        assert set(rows)=={101,102} and rows[101]['reappeared']=='True'
+        assert rows[102]['pending']=='True' and list(restored.pending)==[(102,-9)]
+        assert restored.anchors==[[100,101]]
+    pts=[(0,100),(100,200)]
+    v={'last':0}
+    assert s.age_window(300,pts,100,v,60,{})[0] is None
+    assert s.age_window(170,pts,100,v,60,{})==(30,90,'id_estimate')
+    assert s.age_window(300,pts,100,v,60,dict(display_age_min=2,display_precision='minute'))==(60,180,'display_range')
+    check=s.DirectCheck()
+    check.session=MagicMock()
+    resp=check.session.get.return_value.__enter__.return_value
+    resp.status_code=403
+    resp.headers={'cf-mitigated':'challenge'}
+    rec,_=check(dict(id=12345678,url='https://www.vinted.it/items/12345678-test'))
+    assert rec['stop'] and rec['challenge'] and rec['verdict']=='unknown'
+
+if __name__=='__main__':
+    test_direct_review()

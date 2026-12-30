@@ -1,0 +1,60 @@
+name: Oracle day trial
+on:
+  push:
+    branches: [feature/proxyrack-oracle]
+    paths: ['experiments/day-request.txt']
+permissions:
+  contents: read
+concurrency:
+  group: oracle-render-benchmark
+  cancel-in-progress: false
+jobs:
+  part1:
+    if: github.run_attempt == 1 && github.event.head_commit.message == 'Start one Oracle day trial'
+    uses: ./.github/workflows/oracle-segment.yml
+    with:
+      segment: 1
+    secrets:
+      KEY1: ${{ secrets.PROXYRACK_KEY_1 }}
+      KEY2: ${{ secrets.PROXYRACK_KEY_2 }}
+      KEY3: ${{ secrets.PROXYRACK_KEY_3 }}
+  part2:
+    needs: part1
+    if: github.run_attempt == 1
+    uses: ./.github/workflows/oracle-segment.yml
+    with:
+      segment: 2
+    secrets:
+      KEY1: ${{ secrets.PROXYRACK_KEY_1 }}
+      KEY2: ${{ secrets.PROXYRACK_KEY_2 }}
+      KEY3: ${{ secrets.PROXYRACK_KEY_3 }}
+  part3:
+    needs: part2
+    if: github.run_attempt == 1
+    uses: ./.github/workflows/oracle-segment.yml
+    with:
+      segment: 3
+    secrets:
+      KEY1: ${{ secrets.PROXYRACK_KEY_1 }}
+      KEY2: ${{ secrets.PROXYRACK_KEY_2 }}
+      KEY3: ${{ secrets.PROXYRACK_KEY_3 }}
+  part4:
+    needs: part3
+    if: github.run_attempt == 1
+    uses: ./.github/workflows/oracle-segment.yml
+    with:
+      segment: 4
+    secrets:
+      KEY1: ${{ secrets.PROXYRACK_KEY_1 }}
+      KEY2: ${{ secrets.PROXYRACK_KEY_2 }}
+      KEY3: ${{ secrets.PROXYRACK_KEY_3 }}
+  part5:
+    needs: part4
+    if: github.run_attempt == 1
+    uses: ./.github/workflows/oracle-segment.yml
+    with:
+      segment: 5
+    secrets:
+      KEY1: ${{ secrets.PROXYRACK_KEY_1 }}
+      KEY2: ${{ secrets.PROXYRACK_KEY_2 }}
+      KEY3: ${{ secrets.PROXYRACK_KEY_3 }}

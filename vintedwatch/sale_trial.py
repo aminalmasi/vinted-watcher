@@ -129,6 +129,8 @@ class Book:
         self.pending=deque()
         self.candidates=set()
         self.review={}
+        self.first_seen={}
+        self.baseline_id=None
         self.anchors=[]
         self.returned=set()
         self.closed=set()
@@ -176,7 +178,7 @@ def gap_metrics(values,end):
 
 def checkpoint(book,base):
     tmp=Path('sale-state.tmp')
-    tmp.write_text(json.dumps(dict(base=base,items=book.items,closed=sorted(book.closed),review=book.review,returned=sorted(book.returned),anchors=book.anchors)))
+    tmp.write_text(json.dumps(dict(base=base,items=book.items,closed=sorted(book.closed),review=book.review,returned=sorted(book.returned),anchors=book.anchors,first_seen=book.first_seen,baseline_id=book.baseline_id)))
     tmp.replace('sale-state.json')
 
 
@@ -187,6 +189,8 @@ def restore(base):
         return book
     data=json.loads(path.read_text())
     shift=data['base']-base
+    book.first_seen={int(i):v for i,v in data.get('first_seen',{}).items()}
+    book.baseline_id=data.get('baseline_id')
     book.anchors=data.get('anchors',[])
     book.review={int(i):r for i,r in data.get('review',{}).items()}
     for entry in book.review.values():
@@ -332,6 +336,23 @@ def age_window(i,pts,base,v,now,ev):
     if raw is None or raw>base+v['last'] or i>pts[-1][1]:
         return None,None,'uncalibrated'
     return base+v['last']-raw,base+now-raw,'id_estimate'
+
+
+def daily_counts(book):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    zone=ZoneInfo('Europe/Rome')
+    days={}
+    for t,b,root,kind in book.first_seen.values():
+        dt=datetime.fromtimestamp(t,zone)
+        day=days.setdefault(dt.date().isoformat(),dict(baseline=0,older_or_uncertain=0,
+                            new_id_estimate=0,by_brand=Counter(),by_root=Counter(),by_hour=Counter()))
+        day[kind]+=1
+        if kind=='new_id_estimate':
+            day['by_brand'][b]+=1
+            day['by_root'][root]+=1
+            day['by_hour'][dt.strftime('%H%z')]+=1
+    return days
 
 
 class DirectCheck:
@@ -495,6 +516,7 @@ def main():
             if data['newest_age_minutes'] is not None and (data['newest_age_minutes']<0 or max(book.items)>pts[-1][1]):
                 data['newest_age_minutes']=None
             export_review(book)
+            data['daily_uploads']=daily_counts(book)
         Path('sale-summary.json').write_text(json.dumps(data,indent=2))
         print('sale_summary',json.dumps(data),flush=True)
 
@@ -712,6 +734,10 @@ def main():
                             continue
                         unit=assign(row,u[1],units) if lane=='fast' or not valid else u
                         if valid or i in book.items:
+                            if direct and valid and i not in book.first_seen:
+                                kind=('baseline' if book.baseline_id is None else
+                                      'new_id_estimate' if i>book.baseline_id else 'older_or_uncertain')
+                                book.first_seen[i]=(base+now,row.get('brand') or 'Unknown',u[1],kind)
                             book.see(row,unit,sent)
                     if lane=='fast':
                         if valid:
@@ -747,6 +773,8 @@ def main():
                             del active[u]
                             if not active and not full:
                                 stats['sweeps_finished']+=1
+                                if direct and book.baseline_id is None and book.first_seen:
+                                    book.baseline_id=max(book.first_seen)
                                 report()
                 print(json.dumps(rec),file=log,flush=True)
                 if sum(stats[k+'_requests'] for k in ('fast','full','verify'))%25==0:

@@ -111,5 +111,53 @@ def main():
     if stop.is_set() or not all(v['baseline_ready'] for v in report['brands'].values()):
         raise SystemExit('Incomplete discovery audit')
 
+
+def control(ids):
+    from .compare_checks import probe
+    import requests
+    if len(ids)!=300 or len(set(ids))!=300 or not all(i.isdigit() and 8<=len(i)<=14 for i in ids):
+        raise ValueError('Expected 300 unique item IDs')
+    keys=workers()[:3]
+    stop=threading.Event()
+    lock=threading.Lock()
+    end=time.monotonic()+6600
+    results=[]
+    def visit(n,key):
+        with requests.Session() as session:
+            session.trust_env=False
+            for iid in ids[n::len(keys)]:
+                if stop.is_set() or time.monotonic()>=end:
+                    break
+                row=dict(id=int(iid),started=time.time(),worker=n+1)
+                try:
+                    probe(session,'render','https://www.vinted.it/items/'+iid,key,row)
+                except Exception as exc:
+                    row['error']=type(exc).__name__
+                row['finished']=time.time()
+                if row.get('stop'):
+                    stop.set()
+                with lock:
+                    results.append(row)
+                    with open('discovery-pages.jsonl','a') as f:
+                        print(json.dumps(row),file=f)
+                if row.get('error') or row.get('api_http')!=200:
+                    stop.wait(10)
+    Path('discovery-ids.json').write_text(json.dumps(ids))
+    Path('discovery-pages.jsonl').write_text('')
+    with ThreadPoolExecutor(3) as pool:
+        jobs=[pool.submit(visit,n,k) for n,k in enumerate(keys)]
+        for job in jobs:
+            job.result()
+    summary=dict(attempted=len(results),unattempted=300-len(results),stopped=stop.is_set(),
+                 strict=dict(Counter(r.get('strict') or 'unknown' for r in results)))
+    Path('discovery-summary.json').write_text(json.dumps(summary))
+    print(summary)
+    if len(results)<300:
+        raise SystemExit('Partial control observation')
+
 if __name__=='__main__':
-    main()
+    lines=Path('experiments/render-request.txt').read_text().splitlines()
+    if len(lines)>1 and lines[1].startswith('control300-'):
+        control(Path('experiments/control300.txt').read_text().splitlines())
+    else:
+        main()

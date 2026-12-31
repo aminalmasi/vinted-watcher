@@ -123,7 +123,29 @@ def assign(row, root, units):
     return None
 
 
+def first_miss_mode():
+    path=Path('experiments/render-request.txt')
+    return (os.getenv('SALE_TRIAL')=='5h' and path.is_file() and
+            path.read_text().splitlines()[:2]==['sales-5h-3','first-miss-pilot-v1'])
+
+
+def observation(rec):
+    ev=rec.get('evidence') or {}
+    if rec.get('target_http') in (404,410):
+        return 'unavailable'
+    if rec.get('kind')!='detail' or not ev.get('matched_id'):
+        return 'unresolved'
+    status=rec.get('verdict','unknown')
+    if status!='unknown':
+        return status
+    flags=ev.get('flags',{})
+    if any('true' in flags.get(k,[]) for k in ('is_hidden','is_deleted','is_reserved')):
+        return 'other_unavailable'
+    return 'possible_sale' if ev.get('page_can_buy')==['false'] else 'matched_unknown'
+
+
 class Book:
+    threshold=2
     def __init__(self):
         self.items={}
         self.pending=deque()
@@ -144,7 +166,7 @@ class Book:
         old=self.items.get(i,{})
         if old.get('last',-1)>at:
             return
-        if old.get('miss',0)>=2:
+        if old.get('miss',0)>=self.threshold:
             self.returned.add(i)
         self.items[i]=dict(row=row,unit=unit or old.get('unit'),last=at,miss=0,
                            promo=bool(row.get('promoted')),checked=old.get('checked',-1))
@@ -163,10 +185,14 @@ class Book:
             if v['miss']==1:
                 v['first_miss']=ended
                 self.stats['first_miss']+=1
-            if v['miss']>=2 and v['checked']<v['first_miss'] and not v.get('queued'):
+            if self.threshold==1 and v['miss']==2 and i in self.review:
+                self.review[i].setdefault('second_miss',ended)
+            if v['miss']>=self.threshold and v['checked']<v['first_miss'] and not v.get('queued'):
                 self.pending.append((i,v['last']))
                 self.candidates.add(i)
                 self.review.setdefault(i,dict(url=v['row'].get('url'),first_eligible=ended))
+                if self.threshold==1 and v['miss']==1:
+                    print('REVIEW',round(ended),f'https://www.vinted.it/items/{i}',flush=True)
                 v['queued']=True
 
 
@@ -451,7 +477,13 @@ def main():
     segment=int(os.getenv('DIRECT_SEGMENT','0')) if direct else 0
     if segment>1 and not Path('sale-state.json').exists():
         raise SystemExit('Missing handoff checkpoint')
-    book=restore(base)
+    pilot=first_miss_mode()
+    book=Book() if pilot else restore(base)
+    follow=[]
+    sampled=set()
+    if pilot:
+        book.threshold=1
+        print('FIRST_MISS_PILOT 9000 seconds',flush=True)
     if segment>1:
         previous=json.loads(Path('sale-summary.json').read_text())
         if previous.get('segment')!=segment-1 or previous.get('verification_paused') or previous.get('stopped'):
@@ -481,6 +513,8 @@ def main():
         if window<60:
             raise SystemExit('Preflight window closed')
     rescanned=set()
+    if pilot:
+        window,limit=9000,2700
     deadline=window-20
     if short or stress:
         os.environ['SALE_END_MONOTONIC']=str(start+window-10)
@@ -496,6 +530,10 @@ def main():
     tick=next_full=issued=failures=0
     stop=False
     def report():
+        if pilot:
+            stats['followup_remaining']=len(follow)
+            stats['sampled']=len(sampled)
+            export_review(book)
         checkpoint(book,base)
         end=elapsed()
         gaps=[gap_metrics(covered[u],end) for u in units]
@@ -543,7 +581,7 @@ def main():
                 while book.pending:
                     iid,last=book.pending.popleft()
                     v=book.items.get(iid)
-                    if not v or v['last']!=last or v['miss']<2:
+                    if not v or v['last']!=last or v['miss']<book.threshold:
                         continue
                     if not direct and stats['paid_attempts']>=300:
                         book.pending.appendleft((iid,last))
@@ -569,10 +607,13 @@ def main():
                 elif fast:
                     u,page=fast.popleft()
                     push(idle.pop(), 'fast',u,page,0)
-                elif not (paid or direct) and book.pending and not any(args[1]=='verify' for args in jobs.values()):
+                elif pilot and follow and follow[0][0]<=elapsed() and not any(a[1] in ('verify','probe') for a in jobs.values()):
+                    _,record=follow.pop(0)
+                    push(idle.pop(),'probe',('followup','diagnostic',None,None),0,0,record)
+                elif not (paid or direct) and book.pending and not any(args[1]=='verify' or (pilot and args[1]=='probe') for args in jobs.values()):
                     iid,last=book.pending.popleft()
                     v=book.items.get(iid)
-                    if not v or v['last']!=last or v['miss']<2:
+                    if not v or v['last']!=last or v['miss']<book.threshold:
                         continue
                     v['checked']=elapsed()
                     v['row']['verify_sale']=True
@@ -626,6 +667,10 @@ def main():
                 stats[lane+'_requests']+=1
                 stats[rec['kind']]+=1
                 rec.update(lane=lane,root=u[1],low=u[2],high=u[3],sent=round(sent,2),attempt=attempt)
+                if pilot and lane in ('verify','probe'):
+                    rec.update(item_id=record['id'],finished=now,signal=observation(rec))
+                    if lane=='probe':
+                        rec.update(offset_min=record['offset'],reference=record['reference'])
                 incomplete=lane!='verify' and (rec.get('partial_parse') or len(rows)>96)
                 transient=server_error or limited or incomplete or rec['kind'] in RETRY or rec.get('target_http') in (500,502,503,504)
                 if worker==3: transient=False
@@ -633,7 +678,7 @@ def main():
                 stop |= failures>=6
                 if lane=='verify' and rec.get('evidence',{}).get('page_can_buy')==['false']:
                     stats['legacy_unbuyable_pages']+=1
-                if transient and not stop and attempt<(2 if limited or server_error else 1):
+                if transient and not (pilot and page==0) and not stop and attempt<(2 if limited or server_error else 1):
                     print(json.dumps(rec),file=log,flush=True)
                     retry.append((now+pause,worker if limited or pause else None,lane,u,page,attempt+1,record))
                     stats['retry_queued']+=1
@@ -655,11 +700,26 @@ def main():
                     i=record['id']
                     v=book.items.get(i)
                     status=rec.get('verdict','removed' if rec.get('target_http') in (404,410) else 'unknown')
+                    if pilot:
+                        entry=book.review[i]
+                        entry.update(status=status,http=rec.get('target_http'))
+                        entry.setdefault('checks',[]).append(dict(sent=sent,finished=now,signal=observation(rec)))
+                        if observation(rec)=='unresolved' and len(entry['checks'])==1 and now+300<deadline:
+                            follow.append((now+300,dict(record,source='retry5',offset=5,reference=now)))
+                            follow.sort(key=lambda x:x[0])
+                        if i not in sampled and len(sampled)<8 and now+3600<deadline:
+                            sampled.add(i)
+                            for delay in (15,30,60):
+                                follow.append((now+60*delay,dict(record,source='followup',offset=delay,reference=now)))
+                            follow.sort(key=lambda x:x[0])
                     if direct:
                         book.review[i].update(http=rec.get('target_http'),status=status)
                         print('direct_check',i,status,rec.get('target_http'),flush=True)
                         if paid_disabled:
                             print('::warning::Direct verification paused. Pending IDs remain in manual-review.csv.',flush=True)
+                    if pilot and (not v or v['row'] is not record):
+                        rec['stale']=True
+                        print(json.dumps(rec),file=log,flush=True)
                     if not v or v['row'] is not record:
                         stats['stale_check']+=1
                         continue
@@ -699,6 +759,10 @@ def main():
                         stats['sold_last_seen_after_23m']+=int(low>=1380)
                         stats['photo_urls']+=len(event['photos'])
                     print(json.dumps(event),file=events,flush=True)
+                    if pilot:
+                        print(json.dumps(rec),file=log,flush=True)
+                        # Keep observing the catalogue even after a verdict for paired comparison.
+                        continue
                     if status in ('likely_sold','removed'):
                         book.closed.add(i)
                         del book.items[i]
@@ -734,9 +798,11 @@ def main():
                             continue
                         unit=assign(row,u[1],units) if lane=='fast' or not valid else u
                         if valid or i in book.items:
-                            if direct and valid and i not in book.first_seen:
+                            if (direct or pilot) and valid and i not in book.first_seen:
                                 kind=('baseline' if book.baseline_id is None else
                                       'new_id_estimate' if i>book.baseline_id else 'older_or_uncertain')
+                                if pilot and kind=='new_id_estimate' and (lane!='fast' or not polls[u[1]] or now-polls[u[1]][-1]>360):
+                                    kind='older_or_uncertain'
                                 book.first_seen[i]=(base+now,row.get('brand') or 'Unknown',u[1],kind)
                             book.see(row,unit,sent)
                     if lane=='fast':
@@ -773,7 +839,7 @@ def main():
                             del active[u]
                             if not active and not full:
                                 stats['sweeps_finished']+=1
-                                if direct and book.baseline_id is None and book.first_seen:
+                                if (direct or pilot) and book.baseline_id is None and book.first_seen:
                                     book.baseline_id=max(book.first_seen)
                                 report()
                 print(json.dumps(rec),file=log,flush=True)
@@ -791,6 +857,7 @@ def main():
 
 if __name__=='__main__':
     main()
+
 
 
 

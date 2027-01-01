@@ -493,7 +493,7 @@ def main():
                    url='https://www.vinted.it/items/11384839220-bottes-prada-linea-rossa-vintage-90s-00s-cuir-leather-vera-pelle-stivali')
         rec,_=fetch(1,workers()[0],('Prada',row,0))
         rec.update(item_id=row['id'],alternative=shadow(rec))
-        Path('sale-events.jsonl').write_text(json.dumps(rec)+'\\n')
+        Path('sale-events.jsonl').write_text(json.dumps(rec)+'\n')
         print('single item',rec['kind'],rec.get('target_http'),rec.get('verdict'),rec['alternative'],len(rec.get('evidence',{}).get('gallery',{}).get('urls',[])))
         return
     direct=os.getenv('SALE_TRIAL')=='direct5h'

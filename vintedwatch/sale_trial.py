@@ -92,6 +92,8 @@ def verdict(html, resolved, iid, evidence=None):
         if ts is not None:
             evidence.update(display_age_min=round((observed.timestamp()-ts)/60,1),
                             display_precision=unit)
+    if evidence is not None and evidence['matched_id'] and os.getenv('QUICK_GALLERY')=='1':
+        evidence['gallery']=gallery(soup)
     state=classify_signals(flags,sold,live,reserved)
     if state!='likely_sold':
         return state,[]
@@ -448,6 +450,40 @@ class DirectCheck:
             rec['seconds']=round(time.monotonic()-started,2)
 
 
+def review_mode():
+    path=Path('experiments/render-request.txt')
+    return (os.getenv('SALE_TRIAL')=='5h' and path.is_file() and
+            path.read_text().splitlines()[:2]==['sales-5h-3','quick-review-v2'])
+
+
+def shadow(rec):
+    ev=rec.get('evidence') or {}
+    if rec.get('target_http') in (404,410):
+        return 'unavailable'
+    if rec.get('target_http')!=200 or rec.get('kind')!='detail' or not ev.get('matched_id'):
+        return 'unresolved'
+    if rec.get('verdict','unknown')!='unknown':
+        return rec['verdict']
+    flags=ev.get('flags',{})
+    if any('true' in flags.get(k,[]) for k in ('is_reserved','is_hidden','is_deleted')):
+        return 'other_unavailable'
+    if 'false' in flags.get('is_sold',[]) or ev.get('in_stock'):
+        return 'matched_unknown'
+    return observation(rec)
+
+
+def gallery(soup):
+    urls=[]
+    slots=soup.select('img[data-testid^="item-photo-"], [data-testid^="item-photo-"] img')
+    for img in slots:
+        if img.find_parent('a',href=re.compile('/items/')):
+            continue
+        url=img.get('data-src') or img.get('src') or ''
+        if re.match(r'^https://images[0-9]*[.]vinted[.]net/',url) and url not in urls:
+            urls.append(url)
+    return dict(visible_slots=len(slots),urls=urls)
+
+
 def main():
     direct=os.getenv('SALE_TRIAL')=='direct5h'
     next_check=0
@@ -477,13 +513,17 @@ def main():
     segment=int(os.getenv('DIRECT_SEGMENT','0')) if direct else 0
     if segment>1 and not Path('sale-state.json').exists():
         raise SystemExit('Missing handoff checkpoint')
-    pilot=first_miss_mode()
+    quick=review_mode()
+    pilot=quick or first_miss_mode()
+    if quick:
+        os.environ['QUICK_GALLERY']='1'
+        print('Quick review: three Oracle workers, maximum 75 minutes',flush=True)
     book=Book() if pilot else restore(base)
     follow=[]
     sampled=set()
     if pilot:
         book.threshold=1
-        print('FIRST_MISS_PILOT 9000 seconds',flush=True)
+        if not quick: print('FIRST_MISS_PILOT 9000 seconds',flush=True)
     if segment>1:
         previous=json.loads(Path('sale-summary.json').read_text())
         if previous.get('segment')!=segment-1 or previous.get('verification_paused') or previous.get('stopped'):
@@ -515,6 +555,8 @@ def main():
     rescanned=set()
     if pilot:
         window,limit=9000,2700
+    if quick:
+        window,limit=4500,1350
     deadline=window-20
     if short or stress:
         os.environ['SALE_END_MONOTONIC']=str(start+window-10)
@@ -569,6 +611,10 @@ def main():
     with ThreadPoolExecutor(4 if paid or direct else 3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
         while jobs or (not stop and issued<limit and elapsed()<deadline):
             now=elapsed()
+            if quick and book.review:
+                oldest=min(x['first_eligible'] for x in book.review.values())
+                if now-oldest>=480 or stats['verify_requests']>=6:
+                    deadline=min(deadline,now)
             if now<deadline and now>=tick:
                 fast.extend((('all',r,None,None),1) for r in tracker.ROOTS)
                 tick+=FAST
@@ -576,7 +622,7 @@ def main():
                 rescanned.clear()
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1
-                next_full=now+SWEEP
+                next_full=now+(0 if quick else SWEEP)
             if (paid or direct) and now>=next_check and not paid_disabled and not stop and now<deadline and issued<limit and not any(a[1]=='verify' for a in jobs.values()):
                 while book.pending:
                     iid,last=book.pending.popleft()
@@ -598,7 +644,8 @@ def main():
                 if ready[idle[-1]]>elapsed():
                     break
                 due=next((x for x in retry if x[0]<=elapsed() and (x[1] is None or x[1] in idle)),None)
-                if due and not fast:
+                urgent=quick and book.pending and not any(a[1] in ('verify','probe') for a in jobs.values())
+                if due and not fast and not urgent and (due[1] is None or ready[due[1]]<=elapsed()):
                     retry.remove(due)
                     w=idle.pop() if due[1] is None else due[1]
                     if due[1] is not None:
@@ -607,7 +654,7 @@ def main():
                 elif fast:
                     u,page=fast.popleft()
                     push(idle.pop(), 'fast',u,page,0)
-                elif pilot and follow and follow[0][0]<=elapsed() and not any(a[1] in ('verify','probe') for a in jobs.values()):
+                elif pilot and not urgent and follow and follow[0][0]<=elapsed() and not any(a[1] in ('verify','probe') for a in jobs.values()):
                     _,record=follow.pop(0)
                     push(idle.pop(),'probe',('followup','diagnostic',None,None),0,0,record)
                 elif not (paid or direct) and book.pending and not any(args[1]=='verify' or (pilot and args[1]=='probe') for args in jobs.values()):
@@ -645,9 +692,12 @@ def main():
                     rec['stop']=False
                     pause=30*(attempt+1)
                     stats['api_5xx']+=1
+                if quick and limited:
+                    # Respect the rate limit across the entire pool, including in-flight completions.
+                    ready=[max(t,now+pause) for t in ready]
                 if worker!=3: streak[worker]=streak[worker]+1 if limited else 0
                 if worker!=3:
-                    ready[worker]=now+pause
+                    ready[worker]=max(ready[worker],now+pause)
                 else:
                     next_check=now+(2.5 if rec['kind']=='detail' else 30) if direct else now
                     stats[prefix+'_body_bytes']+=rec['body_bytes']
@@ -700,14 +750,19 @@ def main():
                     i=record['id']
                     v=book.items.get(i)
                     status=rec.get('verdict','removed' if rec.get('target_http') in (404,410) else 'unknown')
+                    if quick and status=='removed':
+                        status='unknown'
                     if pilot:
                         entry=book.review[i]
                         entry.update(status=status,http=rec.get('target_http'))
                         entry.setdefault('checks',[]).append(dict(sent=sent,finished=now,signal=observation(rec)))
-                        if observation(rec)=='unresolved' and len(entry['checks'])==1 and now+300<deadline:
+                        if quick and observation(rec)=='unresolved' and now+120<deadline and not rec.get('stop'):
+                            follow.append((now+max(120,pause),dict(record,source='retry5',offset=max(120,pause)/60,reference=now)))
+                            follow.sort(key=lambda x:x[0])
+                        if not quick and observation(rec)=='unresolved' and len(entry['checks'])==1 and now+300<deadline:
                             follow.append((now+300,dict(record,source='retry5',offset=5,reference=now)))
                             follow.sort(key=lambda x:x[0])
-                        if i not in sampled and len(sampled)<8 and now+3600<deadline:
+                        if not quick and i not in sampled and len(sampled)<8 and now+3600<deadline:
                             sampled.add(i)
                             for delay in (15,30,60):
                                 follow.append((now+60*delay,dict(record,source='followup',offset=delay,reference=now)))
@@ -732,6 +787,14 @@ def main():
                                verified_age_min=round(high/60,1),brand=record['brand'])
                     event['evidence']=rec.get('evidence',{})
                     event['request_kind']=rec['kind']
+                    if quick:
+                        event.update(alternative=shadow(rec),detected_epoch=base+v['first_miss'],
+                                     sent_epoch=base+sent,finished_epoch=base+now,
+                                     queue_seconds=round(sent-v['first_miss'],2),
+                                     http=rec.get('target_http'),api_http=rec.get('api_http'))
+                        if status=='removed':
+                            event['status']='unknown'
+                        stats['shadow_'+event['alternative']]+=1
                     if direct:
                         event.update(url=record['url'],legacy=rec.get('legacy'),strict=rec.get('strict'),http=rec.get('target_http'))
                         stats['direct_http_'+str(rec.get('target_http'))]+=1
@@ -848,7 +911,9 @@ def main():
     report()
     if paid_disabled:
         raise SystemExit(('Direct' if direct else 'Residential')+' verification paused, see saved candidate queue')
-    if stress and (stats['sweeps_finished']<3 or elapsed()<deadline):
+    if quick and not book.review:
+        raise SystemExit("No covered disappearance observed")
+    if stress and not quick and (stats['sweeps_finished']<3 or elapsed()<deadline):
         raise SystemExit('Stress trial incomplete')
     if short and stats['sweeps_finished']<2:
         raise SystemExit('Incomplete: fewer than two sweeps finished')
@@ -857,11 +922,3 @@ def main():
 
 if __name__=='__main__':
     main()
-
-
-
-
-
-
-
-

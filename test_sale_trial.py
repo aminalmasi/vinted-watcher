@@ -197,3 +197,24 @@ def test_direct_review():
 
 if __name__=='__main__':
     test_direct_review()
+
+
+def test_quick_review():
+    r=dict(kind='detail',target_http=200,evidence=dict(matched_id=True,page_can_buy=['false']))
+    assert s.shadow(r)=='possible_sale'
+    for k in ['is_reserved','is_hidden','is_deleted']:
+        assert s.shadow(dict(r,evidence=dict(r['evidence'],flags={k:['true']})))=='other_unavailable'
+    assert s.shadow(dict(r,target_http=404))=='unavailable'
+    assert s.shadow(dict(r,kind='ReadTimeout'))=='unresolved'
+    assert s.shadow(dict(r,evidence={}))=='unresolved'
+    assert s.cooldown(dict(api_http=429,retry_after=160),1)==160
+    with patch.dict(os.environ,QUICK_GALLERY='1'):
+        ev={}
+        html='<script>{"item_id":12345678,"can_buy":false}</script>'+''.join(
+            f'<img data-testid="item-photo-{i}" src="https://images1.vinted.net/{i}">' for i in [1,2,2])
+        html+='<a href="/items/33333333"><img data-testid="item-photo-3" src="https://images1.vinted.net/3"></a>'
+        assert s.verdict(html,'https://www.vinted.it/items/12345678',12345678,ev)[0]=='unknown'
+        assert ev['gallery']['urls']==['https://images1.vinted.net/1','https://images1.vinted.net/2']
+
+if __name__=='__main__':
+    test_quick_review()

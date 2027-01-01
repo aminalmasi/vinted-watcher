@@ -485,6 +485,17 @@ def gallery(soup):
 
 
 def main():
+    request=Path('experiments/render-request.txt')
+    if os.getenv('SALE_TRIAL')=='5h' and request.exists() and request.read_text().splitlines()==['sales-5h-3','prada-only-11384839220']:
+        os.environ['QUICK_GALLERY']='1'
+        row=dict.fromkeys(('title','price','size','condition','thumbnail'))
+        row.update(id=11384839220,brand='Prada',verify_sale=True,
+                   url='https://www.vinted.it/items/11384839220-bottes-prada-linea-rossa-vintage-90s-00s-cuir-leather-vera-pelle-stivali')
+        rec,_=fetch(1,workers()[0],('Prada',row,0))
+        rec.update(item_id=row['id'],alternative=shadow(rec))
+        Path('sale-events.jsonl').write_text(json.dumps(rec)+'\\n')
+        print('single item',rec['kind'],rec.get('target_http'),rec.get('verdict'),rec['alternative'],len(rec.get('evidence',{}).get('gallery',{}).get('urls',[])))
+        return
     direct=os.getenv('SALE_TRIAL')=='direct5h'
     next_check=0
     verifier=DirectCheck() if direct else residential

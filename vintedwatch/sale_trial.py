@@ -524,11 +524,13 @@ def main():
     segment=int(os.getenv('DIRECT_SEGMENT','0')) if direct else 0
     if segment>1 and not Path('sale-state.json').exists():
         raise SystemExit('Missing handoff checkpoint')
-    quick=review_mode()
+    extended_review=(os.getenv('SALE_TRIAL')=='5h' and request.is_file() and
+                     request.read_text().splitlines()==['sales-5h-3','first-miss-3h-20270101'])
+    quick=extended_review or review_mode()
     pilot=quick or first_miss_mode()
     if quick:
         os.environ['QUICK_GALLERY']='1'
-        print('Quick review: three Oracle workers, maximum 75 minutes',flush=True)
+        print('Three Oracle workers, review minutes',180 if extended_review else 75,flush=True)
     book=Book() if pilot else restore(base)
     follow=[]
     sampled=set()
@@ -567,7 +569,7 @@ def main():
     if pilot:
         window,limit=9000,2700
     if quick:
-        window,limit=4500,1350
+        window,limit=(10800,3240) if extended_review else (4500,1350)
     deadline=window-20
     if short or stress:
         os.environ['SALE_END_MONOTONIC']=str(start+window-10)
@@ -622,14 +624,18 @@ def main():
     with ThreadPoolExecutor(4 if paid or direct else 3) as pool, open('sale-pages.jsonl','w') as log, open('sale-events.jsonl','w') as events:
         while jobs or (not stop and issued<limit and elapsed()<deadline):
             now=elapsed()
-            if quick and book.review:
+            # Reserve the final five minutes and 30 requests for outstanding checks.
+            draining=extended_review and (now>=window-300 or issued>=limit-30)
+            if draining and not jobs and not book.pending and not follow:
+                break
+            if quick and not extended_review and book.review:
                 oldest=min(x['first_eligible'] for x in book.review.values())
                 if now-oldest>=480 or stats['verify_requests']>=6:
                     deadline=min(deadline,now)
-            if now<deadline and now>=tick:
+            if not draining and now<deadline and now>=tick:
                 fast.extend((('all',r,None,None),1) for r in tracker.ROOTS)
                 tick+=FAST
-            if now<deadline and now>=next_full and not full and not active and (extended or not short or stats['sweeps_started']<2):
+            if not draining and now<deadline and now>=next_full and not full and not active and (extended or not short or stats['sweeps_started']<2):
                 rescanned.clear()
                 full.extend((u,1) for u in units)
                 stats['sweeps_started']+=1
@@ -656,13 +662,13 @@ def main():
                     break
                 due=next((x for x in retry if x[0]<=elapsed() and (x[1] is None or x[1] in idle)),None)
                 urgent=quick and book.pending and not any(a[1] in ('verify','probe') for a in jobs.values())
-                if due and not fast and not urgent and (due[1] is None or ready[due[1]]<=elapsed()):
+                if not draining and due and not fast and not urgent and (due[1] is None or ready[due[1]]<=elapsed()):
                     retry.remove(due)
                     w=idle.pop() if due[1] is None else due[1]
                     if due[1] is not None:
                         idle.remove(w)
                     push(w,*due[2:])
-                elif fast:
+                elif fast and not draining and not (extended_review and urgent):
                     u,page=fast.popleft()
                     push(idle.pop(), 'fast',u,page,0)
                 elif pilot and not urgent and follow and follow[0][0]<=elapsed() and not any(a[1] in ('verify','probe') for a in jobs.values()):
@@ -679,7 +685,7 @@ def main():
                 elif probes and not any(args[1] in ('probe','verify') for args in jobs.values()):
                     record=probes.popleft()
                     push(idle.pop(),'probe',(record['source'],'diagnostic',None,None),0,0,record)
-                elif full:
+                elif full and not draining:
                     u,page=full.popleft()
                     if page==1:
                         active[u]=[elapsed(),set(),set()]
@@ -910,6 +916,8 @@ def main():
                             elif u in rescanned and outcome=='boundary':
                                 stats['overlap_recovered']+=1
                             book.finish(u,begun,now,outcome=='boundary',seen,grace)
+                            if extended_review and book.pending:
+                                export_review(book)
                             del active[u]
                             if not active and not full:
                                 stats['sweeps_finished']+=1
@@ -922,6 +930,10 @@ def main():
     report()
     if paid_disabled:
         raise SystemExit(('Direct' if direct else 'Residential')+' verification paused, see saved candidate queue')
+    if extended_review:
+        print('REVIEW_END',len(book.review),'pending',len(book.pending),'followups',len(follow),flush=True)
+        if elapsed()<window-301 and issued<limit-30:
+            raise SystemExit('Early review stop')
     if quick and not book.review:
         raise SystemExit("No covered disappearance observed")
     if stress and not quick and (stats['sweeps_finished']<3 or elapsed()<deadline):
